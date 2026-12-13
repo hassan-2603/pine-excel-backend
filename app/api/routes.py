@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -304,6 +304,112 @@ async def get_trade_history(
             }
         )
     return result
+
+
+@router.get("/trades/calendar-summary")
+async def get_calendar_summary(
+    db: AsyncSession = Depends(get_db_session),
+) -> List[Dict[str, Any]]:
+    """Returns per-day trade count and P&L summary from PostgreSQL for calendar highlighting."""
+    rows = (
+        await db.execute(select(DailyPnLRecord).order_by(desc(DailyPnLRecord.trading_date)).limit(120))
+    ).scalars().all()
+    return [
+        {
+            "date": r.trading_date.isoformat(),
+            "realized_pnl": str(r.realized_pnl),
+            "charges": str(r.charges),
+            "net_pnl": str(r.net_pnl),
+            "trade_count": r.trade_count,
+        }
+        for r in rows
+    ]
+
+
+@router.get("/trades/by-date")
+async def get_trades_by_date(
+    selected_date: date = Query(..., alias="date"),
+    db: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Fetches all trades and P&L stored in PostgreSQL for the chosen IST calendar date."""
+    start_dt = datetime.combine(selected_date, time.min, tzinfo=IST)
+    end_dt = start_dt + timedelta(days=1)
+
+    trades = (
+        await db.execute(
+            select(ActivePositionRecord)
+            .where(
+                ActivePositionRecord.entry_time >= start_dt,
+                ActivePositionRecord.entry_time < end_dt,
+            )
+            .order_by(desc(ActivePositionRecord.entry_time))
+        )
+    ).scalars().all()
+
+    pnl_row = (
+        await db.execute(select(DailyPnLRecord).where(DailyPnLRecord.trading_date == selected_date))
+    ).scalar_one_or_none()
+
+    total_realized = Decimal("0")
+    total_unrealized = Decimal("0")
+    total_charges = Decimal("0")
+    trade_items: List[Dict[str, Any]] = []
+
+    for t in trades:
+        total_realized += t.realized_pnl
+        total_unrealized += t.unrealized_pnl
+        total_charges += t.charges
+
+        tgt_hist = (
+            await db.execute(
+                select(TargetHistoryRecord)
+                .where(TargetHistoryRecord.trade_id == t.trade_id)
+                .order_by(TargetHistoryRecord.created_at)
+            )
+        ).scalars().all()
+        sl_hist = (
+            await db.execute(
+                select(StopLossHistoryRecord)
+                .where(StopLossHistoryRecord.trade_id == t.trade_id)
+                .order_by(StopLossHistoryRecord.created_at)
+            )
+        ).scalars().all()
+
+        trade_items.append(
+            {
+                "trade_id": t.trade_id,
+                "entry_time": t.entry_time.isoformat(),
+                "exit_time": t.exit_time.isoformat() if t.exit_time else None,
+                "instrument": t.instrument,
+                "contract_symbol": t.contract_symbol,
+                "direction": t.direction,
+                "quantity": t.filled_quantity,
+                "entry_price": str(t.entry_price),
+                "exit_price": str(t.exit_price) if t.exit_price else None,
+                "status": t.state,
+                "exit_reason": t.exit_reason,
+                "realized_pnl": str(t.realized_pnl),
+                "unrealized_pnl": str(t.unrealized_pnl),
+                "charges": str(t.charges),
+                "net_pnl": str(t.realized_pnl - t.charges),
+                "targets_hit": [str(x.achieved_target_price) for x in tgt_hist],
+                "sl_moves": len(sl_hist),
+            }
+        )
+
+    day_realized = pnl_row.realized_pnl if pnl_row else total_realized
+    day_charges = pnl_row.charges if pnl_row else total_charges
+    day_net = (pnl_row.net_pnl if pnl_row else (total_realized - total_charges)) + total_unrealized
+
+    return {
+        "date": selected_date.isoformat(),
+        "trade_count": len(trade_items),
+        "realized_pnl": str(day_realized),
+        "unrealized_pnl": str(total_unrealized),
+        "charges": str(day_charges),
+        "net_pnl": str(day_net),
+        "trades": trade_items,
+    }
 
 
 # ================= E. BROKER SETTINGS (ENCRYPTED AT REST) =================
