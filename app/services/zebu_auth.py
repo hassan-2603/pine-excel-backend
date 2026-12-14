@@ -107,10 +107,10 @@ class ZebuAuthService:
         }
 
         url = f"{self.base_url}/QuickAuth"
-        form_data = {"jData": json.dumps(payload, separators=(",", ":"))}
+        raw_body = f"jData={json.dumps(payload, separators=(',', ':'))}"
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(url, data=form_data)
+            resp = await client.post(url, content=raw_body.encode("utf-8"))
             try:
                 data = resp.json()
             except Exception:
@@ -152,13 +152,10 @@ class ZebuAuthService:
             raise ZebuSessionExpiredError("Zebu broker is not connected")
 
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
-        form_data = {
-            "jData": json.dumps(jdata, separators=(",", ":")),
-            "jKey": self._session.susertoken,
-        }
+        raw_body = f"jData={json.dumps(jdata, separators=(',', ':'))}&jKey={self._session.susertoken}"
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(url, data=form_data)
+            resp = await client.post(url, content=raw_body.encode("utf-8"))
             if resp.status_code == 401:
                 self._session.is_active = False
                 raise ZebuSessionExpiredError("Zebu session unauthorized (HTTP 401)")
