@@ -399,6 +399,15 @@ class TradingEngine:
 
         self._had_open_position_prev = len(self.active_trades) > 0
 
+        active_mtm = {}
+        for tid, rt in self.active_trades.items():
+            mult = Decimal("1") if rt.direction == TradeDirection.BUY else Decimal("-1")
+            upnl = (rt.current_market_price - rt.entry_price) * mult * Decimal(rt.filled_quantity)
+            active_mtm[tid] = {
+                "current_market_price": str(rt.current_market_price),
+                "unrealized_pnl": str(upnl),
+            }
+
         await self.ws_hub.broadcast(
             "tick",
             {
@@ -408,9 +417,90 @@ class TradingEngine:
                 "active_trade_count": len(self.active_trades),
                 "bp1": str(self.pine_engine.bp1) if self.pine_engine.bp1 else None,
                 "sp1": str(self.pine_engine.sp1) if self.pine_engine.sp1 else None,
+                "active_mtm": active_mtm,
             },
         )
         return actions_taken
+
+    async def sync_live_market_feed(self) -> Dict[str, Any]:
+        """
+        Subscribes to the active strategy's live Zebu WebSocket feed and bootstraps
+        previous trading day close (ML) + current LTP from Zebu GetQuotes so Excel levels
+        and Pine entry triggers are live immediately upon connecting.
+        """
+        if not self.strategy or not self.zebu_auth.is_connected:
+            return {"subscribed": False, "reason": "Broker not connected or strategy missing"}
+
+        from app.services.instrument_specs import resolve_instrument_spec
+
+        spec = resolve_instrument_spec(self.strategy.instrument)
+        exch = spec.index_exchange
+        token = spec.index_token
+
+        # For MCX instruments without static index tokens, look up active front contract via SearchScrip
+        if not token:
+            try:
+                results = await self.zebu_orders.search_scrip(exch, spec.symbol)
+                if results:
+                    token = str(results[0].get("token", ""))
+            except Exception as exc:
+                logger.warning("SearchScrip failed for %s: %s", spec.symbol, exc)
+
+        if not token:
+            return {"subscribed": False, "reason": f"Could not resolve Zebu token for {spec.symbol}"}
+
+        await self.market_data.subscribe(exch, token, spec.symbol)
+
+        bootstrapped_ml = None
+        bootstrapped_ltp = None
+        try:
+            quote = await self.zebu_orders.get_quotes(exch, token)
+            prev_close_raw = quote.get("c")
+            ltp_raw = quote.get("lp")
+
+            if prev_close_raw and Decimal(str(prev_close_raw)) > 0:
+                ml_val = Decimal(str(prev_close_raw))
+                bootstrapped_ml = str(ml_val)
+                series_type = ExcelSeriesType(self.strategy.excel_series_type)
+                ref_type = (
+                    ReferencePriceType.OPTION_PREV_CLOSE
+                    if series_type in (ExcelSeriesType.OPTION_PREMIUM_CORE, ExcelSeriesType.OPTION_PREMIUM_EXTENDED)
+                    else ReferencePriceType.INDEX_PREV_CLOSE
+                )
+                await self.set_reference_price_and_generate_levels(
+                    instrument=spec.symbol,
+                    reference_price=ml_val,
+                    series_type=series_type,
+                    reference_price_type=ref_type,
+                    source="ZEBU_GETQUOTES_PREV_CLOSE",
+                )
+
+            if ltp_raw and Decimal(str(ltp_raw)) > 0:
+                ltp_val = Decimal(str(ltp_raw))
+                bootstrapped_ltp = str(ltp_val)
+                now_ist = datetime.now(IST)
+                await self.market_data.inject_tick(
+                    MarketTick(
+                        exchange=exch,
+                        token=token,
+                        symbol=spec.symbol,
+                        ltp=ltp_val,
+                        prev_close=Decimal(str(prev_close_raw)) if prev_close_raw else None,
+                        exchange_timestamp=now_ist,
+                        tick_id=f"BOOTSTRAP|{exch}|{token}|{now_ist.isoformat()}|{ltp_val}",
+                    )
+                )
+        except Exception as exc:
+            logger.warning("GetQuotes bootstrap failed for %s|%s: %s", exch, token, exc)
+
+        return {
+            "subscribed": True,
+            "exchange": exch,
+            "token": token,
+            "symbol": spec.symbol,
+            "bootstrapped_ml": bootstrapped_ml,
+            "bootstrapped_ltp": bootstrapped_ltp,
+        }
 
     async def _execute_entry_signal(
         self,

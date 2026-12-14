@@ -529,7 +529,13 @@ async def connect_broker(
     cred.encrypted_session_token = cipher.encrypt(session.susertoken)
     await db.commit()
     await engine.market_data.start()
-    return {"connected": True, "client_id": acc.client_id, "logged_in_at": session.logged_in_at.isoformat()}
+    feed_info = await engine.sync_live_market_feed()
+    return {
+        "connected": True,
+        "client_id": acc.client_id,
+        "logged_in_at": session.logged_in_at.isoformat(),
+        "live_feed": feed_info,
+    }
 
 
 @router.post("/broker/disconnect")
@@ -630,6 +636,8 @@ async def update_strategy(
     await db.commit()
     await db.refresh(strat)
     engine._apply_strategy(strat)
+    if engine.zebu_auth.is_connected:
+        await engine.sync_live_market_feed()
     return await get_strategy(engine)
 
 
