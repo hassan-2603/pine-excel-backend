@@ -78,54 +78,62 @@ class ZebuAuthService:
         cleaned = totp_secret_or_code.strip().replace(" ", "")
         if cleaned.isdigit() and len(cleaned) == 6:
             return cleaned
-        return pyotp.TOTP(cleaned).now()
+        try:
+            return pyotp.TOTP(cleaned.upper()).now()
+        except Exception:
+            # Fallback if user supplied DOB/PAN as factor2
+            return cleaned
 
     async def login(self, creds: ZebuCredentials) -> ZebuSession:
         """Authenticates against Zebu MYNT /QuickAuth endpoint."""
+        uid = creds.client_id.strip().upper()
+        vc = creds.vendor_code.strip()
+        pwd = creds.password.strip()
+        base_key = creds.base_key.strip()
+
         factor2 = self._resolve_totp(creds.totp_secret)
-        pwd_hash = self._sha256(creds.password)
-        appkey_hash = self._sha256(f"{creds.client_id}|{creds.base_key}")
+        pwd_hash = self._sha256(pwd)
+        appkey_hash = self._sha256(f"{uid}|{base_key}")
 
         payload = {
             "apkversion": "1.0.0",
-            "uid": creds.client_id,
+            "uid": uid,
             "pwd": pwd_hash,
             "factor2": factor2,
-            "vc": creds.vendor_code,
+            "vc": vc,
             "appkey": appkey_hash,
             "imei": creds.imei,
             "source": "API",
         }
 
         url = f"{self.base_url}/QuickAuth"
-        form_body = f"jData={json.dumps(payload, separators=(',', ':'))}"
+        form_data = {"jData": json.dumps(payload, separators=(",", ":"))}
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                url,
-                content=form_body,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            resp = await client.post(url, data=form_data)
+            try:
+                data = resp.json()
+            except Exception:
+                resp.raise_for_status()
+                raise ZebuAuthError(f"Unexpected non-JSON response (HTTP {resp.status_code})")
 
         if data.get("stat") != "Ok" or not data.get("susertoken"):
-            emsg = data.get("emsg", "Unknown Zebu authentication failure")
-            logger.warning("Zebu authentication rejected for client %s: %s", creds.client_id, emsg)
+            emsg = data.get("emsg") or f"Zebu rejected login (HTTP {resp.status_code})"
+            logger.warning("Zebu authentication rejected for client %s: %s", uid, emsg)
             raise ZebuAuthError(emsg)
 
         now = datetime.now(IST)
         # Noren sessions expire at end of trading day / ~12h
         self._credentials = creds
         self._session = ZebuSession(
-            client_id=creds.client_id,
-            vendor_code=creds.vendor_code,
+            client_id=uid,
+            vendor_code=vc,
             susertoken=data["susertoken"],
             logged_in_at=now,
             expires_at=now + timedelta(hours=12),
             is_active=True,
         )
-        logger.info("Zebu session established for client %s", creds.client_id)
+        logger.info("Zebu session established for client %s", uid)
         return self._session
 
     async def logout(self) -> None:
@@ -139,28 +147,30 @@ class ZebuAuthService:
         self._session = None
 
     async def post_authenticated(self, endpoint: str, jdata: Dict[str, Any]) -> Any:
-        """Executes an authenticated NorenOMS POST request with jData and jKey."""
+        """Executes an authenticated NorenOMS POST request with URL-encoded jData and jKey."""
         if not self._session or not self._session.is_active:
             raise ZebuSessionExpiredError("Zebu broker is not connected")
 
         url = f"{self.base_url}/{endpoint.lstrip('/')}"
-        form_body = f"jData={json.dumps(jdata, separators=(',', ':'))}&jKey={self._session.susertoken}"
+        form_data = {
+            "jData": json.dumps(jdata, separators=(",", ":")),
+            "jKey": self._session.susertoken,
+        }
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(
-                url,
-                content=form_body,
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
-            )
+            resp = await client.post(url, data=form_data)
             if resp.status_code == 401:
                 self._session.is_active = False
                 raise ZebuSessionExpiredError("Zebu session unauthorized (HTTP 401)")
-            resp.raise_for_status()
-            data = resp.json()
+            try:
+                data = resp.json()
+            except Exception:
+                resp.raise_for_status()
+                raise ZebuAuthError(f"Unexpected non-JSON response (HTTP {resp.status_code})")
 
         if isinstance(data, dict) and data.get("stat") == "Not_Ok":
             emsg = str(data.get("emsg", ""))
-            if "session" in emsg.lower() or "invalid" in emsg.lower() and "key" in emsg.lower():
+            if "session" in emsg.lower() or ("invalid" in emsg.lower() and "key" in emsg.lower()):
                 self._session.is_active = False
                 raise ZebuSessionExpiredError(emsg)
         return data
