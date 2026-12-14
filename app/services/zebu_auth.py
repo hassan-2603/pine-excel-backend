@@ -156,9 +156,16 @@ class ZebuAuthService:
 
         factor2 = self._resolve_totp(creds.totp_secret)
         pwd_hash = self._sha256(pwd)
-        appkey_candidates = [self._sha256(f"{uid}|{base_key}")]
-        if len(base_key) == 64 and all(c in "0123456789abcdefABCDEF" for c in base_key):
-            appkey_candidates.append(base_key.lower())
+        appkey_candidates = [
+            self._sha256(f"{uid}|{base_key}"),
+            base_key,
+            self._sha256(base_key),
+            self._sha256(f"{uid.lower()}|{base_key}"),
+        ]
+        if vc != uid:
+            appkey_candidates.append(self._sha256(f"{vc}|{base_key}"))
+        # Deduplicate while preserving order
+        appkey_candidates = list(dict.fromkeys(appkey_candidates))
 
         url = f"{self.base_url}/QuickAuth"
         data: Dict[str, Any] = {}
