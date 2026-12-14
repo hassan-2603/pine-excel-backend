@@ -156,30 +156,30 @@ class ZebuAuthService:
 
         factor2 = self._resolve_totp(creds.totp_secret)
         pwd_hash = self._sha256(pwd)
-        appkey_candidates = [
-            self._sha256(f"{uid}|{base_key}"),
-            base_key,
-            self._sha256(base_key),
-            self._sha256(f"{uid.lower()}|{base_key}"),
-        ]
-        if vc != uid:
-            appkey_candidates.append(self._sha256(f"{vc}|{base_key}"))
-        # Deduplicate while preserving order
-        appkey_candidates = list(dict.fromkeys(appkey_candidates))
+        exact_appkey = self._sha256(f"{uid}|{base_key}")
+
+        # Exact NorenOMS QuickAuth: try entered vc first, then toggle _U suffix if Zebu returns Invalid App Key/Vendor
+        vc_candidates = [vc]
+        if not vc.endswith("_U"):
+            vc_candidates.append(f"{uid}_U")
+        elif vc == f"{uid}_U":
+            vc_candidates.append(uid)
 
         url = f"{self.base_url}/QuickAuth"
         data: Dict[str, Any] = {}
         last_status = 400
+        used_vc = vc
 
         async with self._make_client() as client:
-            for idx, appkey_val in enumerate(appkey_candidates):
+            for idx, vc_val in enumerate(vc_candidates):
+                used_vc = vc_val
                 payload = {
                     "apkversion": "1.0.0",
                     "uid": uid,
                     "pwd": pwd_hash,
                     "factor2": factor2,
-                    "vc": vc,
-                    "appkey": appkey_val,
+                    "vc": vc_val,
+                    "appkey": exact_appkey,
                     "imei": imei,
                     "source": "API",
                 }
@@ -200,18 +200,15 @@ class ZebuAuthService:
                 if data.get("stat") == "Ok" and data.get("susertoken"):
                     break
                 emsg_check = str(data.get("emsg", "")).lower()
-                if "invalid app key" not in emsg_check or idx == len(appkey_candidates) - 1:
+                if ("invalid app key" not in emsg_check and "invalid vendor" not in emsg_check) or idx == len(vc_candidates) - 1:
                     break
 
         if data.get("stat") != "Ok" or not data.get("susertoken"):
             emsg = data.get("emsg") or f"Zebu rejected login (HTTP {last_status})"
-            if "invalid app key" in emsg.lower():
-                emsg = (
-                    f"{emsg}. Verify API Secret, Vendor Code ({vc}), Client ID ({uid}), "
-                    f"and Static IP whitelist in mynt.zebuetrade.com."
-                )
-            logger.warning("Zebu authentication rejected for client %s: %s", uid, emsg)
+            logger.warning("Zebu authentication rejected for client %s (vc=%s): %s", uid, used_vc, emsg)
             raise ZebuAuthError(emsg)
+
+        vc = used_vc
 
         now_utc = datetime.now(UTC)
         actid = str(data.get("actid") or uid).strip().upper()
