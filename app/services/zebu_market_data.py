@@ -349,28 +349,35 @@ class ZebuMarketDataService:
                 continue
 
             hb_task: Optional[asyncio.Task] = None
+            target_ws_url = "wss://go.mynt.in/NorenWSAPI/" if session.auth_mode == "OAUTH" else self.ws_url
             try:
-                async with websockets.connect(self.ws_url, ping_interval=20, ping_timeout=10) as ws:
+                async with websockets.connect(target_ws_url, ping_interval=20, ping_timeout=10) as ws:
                     self._ws = ws
                     self._last_rx_mono = time.monotonic()
 
-                    # Send NorenWS connect handshake
-                    await ws.send(
-                        json.dumps(
-                            {
-                                "t": "c",
-                                "uid": session.client_id,
-                                "actid": session.actid,
-                                "source": "API",
-                                "susertoken": session.susertoken,
-                            }
-                        )
-                    )
+                    # Send NorenWS connect handshake (OAuth uses t="a" + accesstoken; QuickAuth uses t="c" + susertoken)
+                    if session.auth_mode == "OAUTH":
+                        handshake = {
+                            "t": "a",
+                            "uid": session.client_id,
+                            "actid": session.actid,
+                            "accesstoken": session.susertoken,
+                            "source": "API",
+                        }
+                    else:
+                        handshake = {
+                            "t": "c",
+                            "uid": session.client_id,
+                            "actid": session.actid,
+                            "source": "API",
+                            "susertoken": session.susertoken,
+                        }
+                    await ws.send(json.dumps(handshake))
 
-                    # Wait explicitly for {"t": "ck", "s": "OK"} before marking connected
+                    # Wait explicitly for ack (ck / ak) before marking connected
                     ack_raw = await asyncio.wait_for(ws.recv(), timeout=10.0)
                     ack = json.loads(ack_raw)
-                    if ack.get("t") != "ck" or str(ack.get("s", "")).upper() != "OK":
+                    if ack.get("t") not in ("ck", "ak") or str(ack.get("s", "")).upper() != "OK":
                         raise RuntimeError(f"NorenWS handshake rejected: {ack}")
 
                     self._connected = True

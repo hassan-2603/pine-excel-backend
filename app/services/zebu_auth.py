@@ -48,6 +48,7 @@ class ZebuSession:
     logged_in_at: datetime
     expires_at: datetime  # Next 06:00 AM IST in UTC
     broker_name: str = "ZEBU_MAIN"
+    auth_mode: str = "QUICKAUTH"  # "QUICKAUTH" or "OAUTH"
     is_active: bool = True
 
 
@@ -115,6 +116,7 @@ class ZebuAuthService:
         logged_in_at: datetime,
         expires_at: datetime,
         broker_name: str = "ZEBU_MAIN",
+        auth_mode: str = "QUICKAUTH",
     ) -> Optional[ZebuSession]:
         """Restores an unexpired persisted session on server startup without re-calling QuickAuth."""
         exp = expires_at if expires_at.tzinfo else expires_at.replace(tzinfo=UTC)
@@ -128,8 +130,67 @@ class ZebuAuthService:
             logged_in_at=logged_in_at,
             expires_at=exp,
             broker_name=broker_name,
+            auth_mode=auth_mode,
             is_active=True,
         )
+        return self._session
+
+    async def exchange_oauth_code(
+        self,
+        *,
+        oauth_client_id: str,
+        oauth_secret: str,
+        code: str,
+        broker_name: str = "ZEBU_OAUTH",
+    ) -> ZebuSession:
+        """
+        Official Zebu MYNT OAuth 2.0 token exchange (matches myntapi noren_oauth.py):
+        POST https://go.mynt.in/NorenWClientAPI/GenAcsTok
+        checksum = sha256(f"{client_id}{secret_key}{code}")
+        body = jData={"code":"<code>","checksum":"<checksum>"}
+        """
+        cid = oauth_client_id.strip()
+        secret = oauth_secret.strip()
+        auth_code = code.strip()
+        if not cid or not secret or not auth_code:
+            raise ZebuAuthError("OAuth Client ID, Secret Code, and authorization code are required")
+
+        checksum = self._sha256(f"{cid}{secret}{auth_code}")
+        url = "https://go.mynt.in/NorenWClientAPI/GenAcsTok"
+        raw_body = f'jData={{"code":"{auth_code}","checksum":"{checksum}"}}'
+
+        async with self._make_client() as client:
+            resp = await client.post(
+                url,
+                content=raw_body.encode("utf-8"),
+                headers={"Content-Type": "text/plain"},
+            )
+            try:
+                data = resp.json()
+            except Exception:
+                raise ZebuAuthError(f"Zebu OAuth GenAcsTok HTTP {resp.status_code}: {resp.text[:200]}")
+
+        token = data.get("susertoken") or data.get("access_token")
+        if not token:
+            emsg = data.get("emsg") or f"Zebu OAuth token exchange failed (HTTP {resp.status_code})"
+            logger.warning("Zebu OAuth exchange rejected for %s: %s", cid, emsg)
+            raise ZebuAuthError(emsg)
+
+        now_utc = datetime.now(UTC)
+        uid = str(data.get("uid") or cid.replace("_U", "")).strip().upper()
+        actid = str(data.get("actid") or uid).strip().upper()
+        self._session = ZebuSession(
+            client_id=uid,
+            actid=actid,
+            vendor_code=cid.upper(),
+            susertoken=str(token),
+            logged_in_at=now_utc,
+            expires_at=next_0600_ist_utc(now_utc),
+            broker_name=broker_name,
+            auth_mode="OAUTH",
+            is_active=True,
+        )
+        logger.info("Zebu OAuth session established for %s (expires %s)", uid, self._session.expires_at.isoformat())
         return self._session
 
     @staticmethod
@@ -217,19 +278,29 @@ class ZebuAuthService:
         self._session = None
 
     async def post_authenticated(self, endpoint: str, jdata: Dict[str, Any]) -> Any:
-        """Executes an authenticated NorenOMS POST with raw jData & jKey, parsing JSON on HTTP >= 400."""
+        """Executes an authenticated NorenOMS POST (supports both QuickAuth jKey and OAuth Bearer)."""
         active = self.get_active_session()
         if not active:
             raise ZebuSessionExpiredError("Zebu broker is not connected or session expired at 06:00 IST")
 
-        url = f"{self.base_url}/{endpoint.lstrip('/')}"
-        raw_body = f"jData={json.dumps(jdata, separators=(',', ':'))}&jKey={active.susertoken}"
+        ep = endpoint.lstrip("/")
+        if active.auth_mode == "OAUTH":
+            url = f"https://go.mynt.in/NorenWClientAPI/{ep}"
+            raw_body = f"jData={json.dumps(jdata, separators=(',', ':'))}"
+            headers = {
+                "Authorization": f"Bearer {active.susertoken}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            }
+        else:
+            url = f"{self.base_url}/{ep}"
+            raw_body = f"jData={json.dumps(jdata, separators=(',', ':'))}&jKey={active.susertoken}"
+            headers = {"Content-Type": "application/x-www-form-urlencoded"}
 
         async with self._make_client() as client:
             resp = await client.post(
                 url,
                 content=raw_body.encode("utf-8"),
-                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                headers=headers,
             )
             if resp.status_code == 401:
                 active.is_active = False

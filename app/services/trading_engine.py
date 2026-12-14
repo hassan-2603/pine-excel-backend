@@ -181,6 +181,7 @@ class TradingEngine:
                                     logged_in_at=acc.last_login_at or datetime.now(timezone.utc),
                                     expires_at=exp,
                                     broker_name=acc.broker_name,
+                                    auth_mode="OAUTH" if acc.broker_name == "ZEBU_OAUTH" else "QUICKAUTH",
                                 )
                                 if restored:
                                     logger.info("Restored unexpired Zebu session for %s on startup", acc.client_id)
