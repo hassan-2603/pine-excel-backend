@@ -420,7 +420,9 @@ async def get_broker_status(
     cipher: CredentialCipher = Depends(get_cipher_dep),
     db: AsyncSession = Depends(get_db_session),
 ) -> BrokerStatusResponse:
-    acc = (await db.execute(select(BrokerAccount).order_by(BrokerAccount.id).limit(1))).scalar_one_or_none()
+    acc = (
+        await db.execute(select(BrokerAccount).order_by(desc(BrokerAccount.updated_at), desc(BrokerAccount.id)).limit(1))
+    ).scalar_one_or_none()
     masked_key = None
     if acc:
         cred = (
@@ -448,23 +450,25 @@ async def save_broker_credentials(
     cipher: CredentialCipher = Depends(get_cipher_dep),
     db: AsyncSession = Depends(get_db_session),
 ) -> Dict[str, Any]:
+    norm_client_id = payload.client_id.strip().upper()
+    norm_vendor_code = payload.vendor_code.strip().upper()
     acc = (
-        await db.execute(select(BrokerAccount).where(BrokerAccount.client_id == payload.client_id))
+        await db.execute(select(BrokerAccount).where(BrokerAccount.client_id == norm_client_id))
     ).scalar_one_or_none()
     if acc is None:
-        acc = BrokerAccount(client_id=payload.client_id, vendor_code=payload.vendor_code)
+        acc = BrokerAccount(client_id=norm_client_id, vendor_code=norm_vendor_code)
         db.add(acc)
         await db.flush()
     else:
-        acc.vendor_code = payload.vendor_code
+        acc.vendor_code = norm_vendor_code
 
     cred = (
         await db.execute(select(EncryptedCredential).where(EncryptedCredential.broker_account_id == acc.id))
     ).scalar_one_or_none()
 
-    enc_pwd = cipher.encrypt(payload.password)
-    enc_base = cipher.encrypt(payload.base_key)
-    enc_totp = cipher.encrypt(payload.totp_secret)
+    enc_pwd = cipher.encrypt(payload.password.strip())
+    enc_base = cipher.encrypt(payload.base_key.strip())
+    enc_totp = cipher.encrypt(payload.totp_secret.strip())
 
     if cred is None:
         db.add(
@@ -499,7 +503,9 @@ async def connect_broker(
     cipher: CredentialCipher = Depends(get_cipher_dep),
     db: AsyncSession = Depends(get_db_session),
 ) -> Dict[str, Any]:
-    acc = (await db.execute(select(BrokerAccount).order_by(BrokerAccount.id).limit(1))).scalar_one_or_none()
+    acc = (
+        await db.execute(select(BrokerAccount).order_by(desc(BrokerAccount.updated_at), desc(BrokerAccount.id)).limit(1))
+    ).scalar_one_or_none()
     if not acc:
         raise HTTPException(status_code=400, detail="Save Zebu broker credentials before connecting")
     cred = (
@@ -545,7 +551,9 @@ async def disconnect_broker(
 ) -> Dict[str, Any]:
     await engine.market_data.stop()
     await engine.zebu_auth.logout()
-    acc = (await db.execute(select(BrokerAccount).order_by(BrokerAccount.id).limit(1))).scalar_one_or_none()
+    acc = (
+        await db.execute(select(BrokerAccount).order_by(desc(BrokerAccount.updated_at), desc(BrokerAccount.id)).limit(1))
+    ).scalar_one_or_none()
     if acc:
         acc.is_connected = False
         await db.commit()

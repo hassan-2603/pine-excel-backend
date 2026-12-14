@@ -85,40 +85,57 @@ class ZebuAuthService:
             return cleaned
 
     async def login(self, creds: ZebuCredentials) -> ZebuSession:
-        """Authenticates against Zebu MYNT /QuickAuth endpoint."""
+        """Authenticates against Zebu MYNT /QuickAuth endpoint (matches official myntapi)."""
         uid = creds.client_id.strip().upper()
-        vc = creds.vendor_code.strip()
+        vc = creds.vendor_code.strip().upper()
         pwd = creds.password.strip()
         base_key = creds.base_key.strip()
 
         factor2 = self._resolve_totp(creds.totp_secret)
         pwd_hash = self._sha256(pwd)
-        appkey_hash = self._sha256(f"{uid}|{base_key}")
-
-        payload = {
-            "apkversion": "1.0.0",
-            "uid": uid,
-            "pwd": pwd_hash,
-            "factor2": factor2,
-            "vc": vc,
-            "appkey": appkey_hash,
-            "imei": creds.imei,
-            "source": "API",
-        }
+        appkey_candidates = [self._sha256(f"{uid}|{base_key}")]
+        # If user pasted an already-hashed 64-char hex appkey, allow fallback on Invalid App Key
+        if len(base_key) == 64 and all(c in "0123456789abcdefABCDEF" for c in base_key):
+            appkey_candidates.append(base_key.lower())
 
         url = f"{self.base_url}/QuickAuth"
-        raw_body = f"jData={json.dumps(payload, separators=(',', ':'))}"
+        data: Dict[str, Any] = {}
+        last_status = 400
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
-            resp = await client.post(url, content=raw_body.encode("utf-8"))
-            try:
-                data = resp.json()
-            except Exception:
-                resp.raise_for_status()
-                raise ZebuAuthError(f"Unexpected non-JSON response (HTTP {resp.status_code})")
+            for idx, appkey_val in enumerate(appkey_candidates):
+                payload = {
+                    "source": "API",
+                    "apkversion": "1.0.0",
+                    "uid": uid,
+                    "pwd": pwd_hash,
+                    "factor2": factor2,
+                    "vc": vc,
+                    "appkey": appkey_val,
+                    "imei": creds.imei,
+                }
+                raw_body = f"jData={json.dumps(payload, separators=(',', ':'))}"
+                resp = await client.post(url, content=raw_body.encode("utf-8"))
+                last_status = resp.status_code
+                try:
+                    data = resp.json()
+                except Exception:
+                    resp.raise_for_status()
+                    raise ZebuAuthError(f"Unexpected non-JSON response (HTTP {resp.status_code})")
+
+                if data.get("stat") == "Ok" and data.get("susertoken"):
+                    break
+                emsg_check = str(data.get("emsg", "")).lower()
+                if "invalid app key" not in emsg_check or idx == len(appkey_candidates) - 1:
+                    break
 
         if data.get("stat") != "Ok" or not data.get("susertoken"):
-            emsg = data.get("emsg") or f"Zebu rejected login (HTTP {resp.status_code})"
+            emsg = data.get("emsg") or f"Zebu rejected login (HTTP {last_status})"
+            if "invalid app key" in emsg.lower():
+                emsg = (
+                    f"{emsg}. Verify your Base Key (API Secret from mynt.zebuetrade.com -> API Key), "
+                    f"Vendor Code ({vc}), and Client ID ({uid}) match exactly and are not expired."
+                )
             logger.warning("Zebu authentication rejected for client %s: %s", uid, emsg)
             raise ZebuAuthError(emsg)
 
