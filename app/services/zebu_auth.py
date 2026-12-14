@@ -158,57 +158,36 @@ class ZebuAuthService:
         pwd_hash = self._sha256(pwd)
         exact_appkey = self._sha256(f"{uid}|{base_key}")
 
-        # Exact NorenOMS QuickAuth: try entered vc first, then toggle _U suffix if Zebu returns Invalid App Key/Vendor
-        vc_candidates = [vc]
-        if not vc.endswith("_U"):
-            vc_candidates.append(f"{uid}_U")
-        elif vc == f"{uid}_U":
-            vc_candidates.append(uid)
-
         url = f"{self.base_url}/QuickAuth"
-        data: Dict[str, Any] = {}
-        last_status = 400
-        used_vc = vc
+        payload = {
+            "apkversion": "1.0.0",
+            "uid": uid,
+            "pwd": pwd_hash,
+            "factor2": factor2,
+            "vc": vc,
+            "appkey": exact_appkey,
+            "imei": imei,
+            "source": "API",
+        }
+        raw_body = f"jData={json.dumps(payload, separators=(',', ':'))}"
 
         async with self._make_client() as client:
-            for idx, vc_val in enumerate(vc_candidates):
-                used_vc = vc_val
-                payload = {
-                    "apkversion": "1.0.0",
-                    "uid": uid,
-                    "pwd": pwd_hash,
-                    "factor2": factor2,
-                    "vc": vc_val,
-                    "appkey": exact_appkey,
-                    "imei": imei,
-                    "source": "API",
-                }
-                raw_body = f"jData={json.dumps(payload, separators=(',', ':'))}"
-                resp = await client.post(
-                    url,
-                    content=raw_body.encode("utf-8"),
-                    headers={"Content-Type": "application/x-www-form-urlencoded"},
-                )
-                last_status = resp.status_code
-                try:
-                    data = resp.json()
-                except Exception:
-                    if resp.status_code >= 400:
-                        raise ZebuAuthError(f"Zebu HTTP {resp.status_code}: {resp.text[:200]}")
-                    raise ZebuAuthError(f"Unexpected non-JSON response (HTTP {resp.status_code})")
-
-                if data.get("stat") == "Ok" and data.get("susertoken"):
-                    break
-                emsg_check = str(data.get("emsg", "")).lower()
-                if ("invalid app key" not in emsg_check and "invalid vendor" not in emsg_check) or idx == len(vc_candidates) - 1:
-                    break
+            resp = await client.post(
+                url,
+                content=raw_body.encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            try:
+                data = resp.json()
+            except Exception:
+                if resp.status_code >= 400:
+                    raise ZebuAuthError(f"Zebu HTTP {resp.status_code}: {resp.text[:200]}")
+                raise ZebuAuthError(f"Unexpected non-JSON response (HTTP {resp.status_code})")
 
         if data.get("stat") != "Ok" or not data.get("susertoken"):
-            emsg = data.get("emsg") or f"Zebu rejected login (HTTP {last_status})"
-            logger.warning("Zebu authentication rejected for client %s (vc=%s): %s", uid, used_vc, emsg)
+            emsg = data.get("emsg") or f"Zebu rejected login (HTTP {resp.status_code})"
+            logger.warning("Zebu authentication rejected for client %s (vc=%s): %s", uid, vc, emsg)
             raise ZebuAuthError(emsg)
-
-        vc = used_vc
 
         now_utc = datetime.now(UTC)
         actid = str(data.get("actid") or uid).strip().upper()
