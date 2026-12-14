@@ -1,4 +1,5 @@
 from typing import AsyncGenerator
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.config import get_settings
@@ -38,6 +39,20 @@ async def create_all_tables() -> None:
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # Safe additive schema upgrades for existing PostgreSQL deployments
+        if engine.dialect.name == "postgresql":
+            await conn.execute(
+                text("ALTER TABLE trading_strategies ADD COLUMN IF NOT EXISTS trade_mode VARCHAR(32) NOT NULL DEFAULT 'OPTIONS_INTRADAY'")
+            )
+            await conn.execute(
+                text("ALTER TABLE trading_strategies ADD COLUMN IF NOT EXISTS target_levels_above INTEGER NOT NULL DEFAULT 2")
+            )
+            await conn.execute(
+                text("ALTER TABLE trading_strategies ADD COLUMN IF NOT EXISTS sl_levels_below INTEGER NOT NULL DEFAULT 1")
+            )
+            await conn.execute(
+                text("ALTER TABLE trading_strategies ADD COLUMN IF NOT EXISTS daily_target NUMERIC(18, 4) NOT NULL DEFAULT 50000")
+            )
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:

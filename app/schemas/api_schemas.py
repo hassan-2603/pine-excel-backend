@@ -38,6 +38,9 @@ class StrategyUpdateRequest(BaseModel):
     expiry_day: Optional[str] = None
     expiry_month: Optional[str] = None
     expiry_year_2d: Optional[str] = None
+    trade_mode: Optional[str] = None
+    target_levels_above: Optional[int] = Field(default=None, ge=1, le=20)
+    sl_levels_below: Optional[int] = Field(default=None, ge=1, le=20)
     trade_direction: Optional[str] = None
     lots: Optional[int] = Field(default=None, ge=1)
     strike_step: Optional[int] = None
@@ -50,6 +53,7 @@ class StrategyUpdateRequest(BaseModel):
     entry_end_time: Optional[str] = None
     square_off_time: Optional[str] = None
     max_daily_loss: Optional[Decimal] = None
+    daily_target: Optional[Decimal] = None
     max_daily_trades: Optional[int] = None
     max_open_positions: Optional[int] = None
     max_position_qty: Optional[int] = None

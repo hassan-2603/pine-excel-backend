@@ -210,6 +210,7 @@ class TradingEngine:
         self.strategy = strat
         self.risk_manager.limits = RiskLimits(
             max_daily_loss=strat.max_daily_loss,
+            daily_target=strat.daily_target,
             max_daily_trades=strat.max_daily_trades,
             max_open_positions=strat.max_open_positions,
             max_position_qty=strat.max_position_qty,
@@ -518,12 +519,19 @@ class TradingEngine:
                     )
                 )
 
-                # Determine starting level in Excel ladder
+                # Determine starting level in Excel ladder + configured Target Levels Above & SL Levels Below
                 direction_enum = TradeDirection(signal.direction)
                 start_idx = SequentialLevelManager.find_starting_level_index(
                     index_level_set.unified_ladder,
                     signal.signal_price,
                     direction_enum,
+                )
+                tgt_steps = max(1, int(self.strategy.target_levels_above or 2))
+                sl_steps = max(1, int(self.strategy.sl_levels_below or 1))
+                final_idx = (
+                    min(start_idx + tgt_steps, len(index_level_set.unified_ladder) - 1)
+                    if direction_enum == TradeDirection.BUY
+                    else max(start_idx - tgt_steps, 0)
                 )
                 level_mgr = SequentialLevelManager(
                     trade_id=trade_id,
@@ -531,6 +539,8 @@ class TradingEngine:
                     ladder=index_level_set.unified_ladder,
                     initial_level_index=start_idx,
                     final_target_rule=FinalTargetRule(self.strategy.final_target_rule),
+                    final_target_index=final_idx,
+                    sl_levels_below=sl_steps,
                 )
 
                 # Place initial protective stop-loss order

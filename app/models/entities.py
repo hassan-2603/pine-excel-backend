@@ -63,6 +63,9 @@ class TradingStrategy(Base):
     expiry_day: Mapped[str] = mapped_column(String(2), default="19", nullable=False)
     expiry_month: Mapped[str] = mapped_column(String(3), default="MAY", nullable=False)
     expiry_year_2d: Mapped[str] = mapped_column(String(2), default="26", nullable=False)
+    trade_mode: Mapped[str] = mapped_column(String(32), default="OPTIONS_INTRADAY", nullable=False)  # OPTIONS_INTRADAY, OPTION_SWING, INDEX
+    target_levels_above: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
+    sl_levels_below: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     trade_direction: Mapped[str] = mapped_column(String(10), default="BUY", nullable=False)  # BUY, SELL, BOTH
     lots: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     strike_step: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
@@ -75,6 +78,7 @@ class TradingStrategy(Base):
     entry_end_time: Mapped[str] = mapped_column(String(8), default="15:15", nullable=False)
     square_off_time: Mapped[str] = mapped_column(String(8), default="15:15", nullable=False)
     max_daily_loss: Mapped[Decimal] = mapped_column(Numeric(18, 4), default=Decimal("25000"), nullable=False)
+    daily_target: Mapped[Decimal] = mapped_column(Numeric(18, 4), default=Decimal("50000"), nullable=False)
     max_daily_trades: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
     max_open_positions: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     max_position_qty: Mapped[int] = mapped_column(Integer, default=1000, nullable=False)

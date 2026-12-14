@@ -86,6 +86,7 @@ class SequentialLevelManager:
         initial_level_index: int,
         final_target_rule: FinalTargetRule = FinalTargetRule.EXIT_AT_FINAL_TARGET,
         final_target_index: Optional[int] = None,
+        sl_levels_below: int = 1,
     ) -> None:
         if len(ladder) < 3:
             raise ValueError("Level ladder must contain at least 3 levels (SL, current, target)")
@@ -99,6 +100,7 @@ class SequentialLevelManager:
         self.direction = direction
         self.ladder: List[LevelPoint] = list(ladder)
         self.final_target_rule = final_target_rule
+        sl_offset = max(1, int(sl_levels_below))
 
         if not (0 <= initial_level_index < len(self.ladder)):
             raise ValueError(f"Initial level index {initial_level_index} out of bounds")
@@ -116,7 +118,7 @@ class SequentialLevelManager:
             if self.final_target_index <= initial_level_index:
                 raise ValueError("BUY final_target_index must be strictly above initial_level_index")
             self.current_index = initial_level_index
-            self.stop_loss_index = initial_level_index - 1
+            self.stop_loss_index = max(0, initial_level_index - sl_offset)
             self.target_index: Optional[int] = initial_level_index + 1
         else:
             if initial_level_index == len(self.ladder) - 1:
@@ -131,7 +133,7 @@ class SequentialLevelManager:
             if self.final_target_index >= initial_level_index:
                 raise ValueError("SELL final_target_index must be strictly below initial_level_index")
             self.current_index = initial_level_index
-            self.stop_loss_index = initial_level_index + 1
+            self.stop_loss_index = min(len(self.ladder) - 1, initial_level_index + sl_offset)
             self.target_index = initial_level_index - 1
 
         self.initial_level_index = initial_level_index

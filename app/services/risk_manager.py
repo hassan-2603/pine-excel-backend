@@ -8,6 +8,7 @@ from typing import Optional
 @dataclass
 class RiskLimits:
     max_daily_loss: Decimal = Decimal("25000")
+    daily_target: Decimal = Decimal("50000")
     max_daily_trades: int = 5
     max_open_positions: int = 1
     max_position_qty: int = 1000
@@ -104,5 +105,7 @@ class RiskManager:
         if current_daily_pnl <= -abs(self.limits.max_daily_loss):
             self.suspend(f"Max daily loss limit breached ({current_daily_pnl})")
             return RiskDecision(False, self.suspended_reason)
+        if self.limits.daily_target > 0 and current_daily_pnl >= self.limits.daily_target:
+            return RiskDecision(False, f"Daily target reached ({current_daily_pnl} >= {self.limits.daily_target})")
 
         return RiskDecision(True, "OK")
