@@ -21,13 +21,13 @@ async def lifespan(app: FastAPI):
     ws_hub = DashboardWebSocketHub()
     cipher = CredentialCipher(settings.credential_encryption_key)
     engine = TradingEngine(session_factory=get_session_factory(), ws_hub=ws_hub)
-    await engine.startup()
+    await engine.startup(cipher=cipher)
 
     app.state.ws_hub = ws_hub
     app.state.cipher = cipher
     app.state.trading_engine = engine
     yield
-    await engine.market_data.stop()
+    await engine.stop_background_tasks()
 
 
 def create_app() -> FastAPI:

@@ -25,6 +25,7 @@ from app.models.entities import (
 from app.schemas.api_schemas import (
     BrokerCredentialsInput,
     BrokerStatusResponse,
+    CloneSessionRequest,
     GenerateLevelsRequest,
     ReplayBatchRequest,
     StrategyUpdateRequest,
@@ -433,14 +434,17 @@ async def get_broker_status(
                 masked_key = cipher.mask(cipher.decrypt(cred.encrypted_base_key))
             except Exception:
                 masked_key = "********"
+    active_sess = engine.zebu_auth.get_active_session()
     return BrokerStatusResponse(
-        broker_name="ZEBU",
+        broker_name=acc.broker_name if acc else "ZEBU_MAIN",
         client_id=acc.client_id if acc else None,
+        user_id_masked=cipher.mask(acc.client_id, visible_tail=3) if acc else None,
         vendor_code=acc.vendor_code if acc else None,
         masked_base_key=masked_key,
-        is_connected=engine.zebu_auth.is_connected,
+        is_connected=active_sess is not None,
         ws_connected=engine.market_data.is_connected,
         last_login_at=acc.last_login_at if acc else None,
+        expires_at=active_sess.expires_at if active_sess else (acc.session_expires_at if acc else None),
     )
 
 
@@ -563,6 +567,90 @@ async def disconnect_broker(
 @router.post("/broker/test")
 async def test_broker_connection(engine: TradingEngine = Depends(get_engine_dep)) -> Dict[str, Any]:
     return await engine.zebu_auth.test_connection()
+
+
+@router.post("/broker/reconcile")
+async def reconcile_broker_now(
+    engine: TradingEngine = Depends(get_engine_dep),
+    db: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Runs live broker PositionBook/OrderBook reconciliation against local persisted trades."""
+    report = await engine.reconciliation.reconcile_on_startup(db)
+    engine.last_reconciliation = report
+    engine.reconciliation_complete = report.ok
+    if report.ok:
+        if engine.risk_manager.suspended_reason and "mismatch" in engine.risk_manager.suspended_reason.lower():
+            engine.risk_manager.clear_suspension()
+            engine.engine_status = "RUNNING"
+    else:
+        engine.risk_manager.suspend("; ".join(report.mismatches))
+        engine.engine_status = "SUSPENDED"
+    return {
+        "ok": report.ok,
+        "recovered_open_trades": report.recovered_open_trades,
+        "broker_positions_checked": report.broker_positions_checked,
+        "mismatches": report.mismatches,
+    }
+
+
+@router.post("/broker/clone-session")
+async def clone_broker_session(
+    payload: CloneSessionRequest,
+    engine: TradingEngine = Depends(get_engine_dep),
+    cipher: CredentialCipher = Depends(get_cipher_dep),
+    db: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """1-click 'Use Main Website Account' — copies unexpired susertoken without re-calling QuickAuth."""
+    src = (
+        await db.execute(
+            select(BrokerAccount)
+            .where(BrokerAccount.broker_name == payload.source_broker_name)
+            .order_by(desc(BrokerAccount.updated_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not src or not src.is_connected or not src.session_expires_at:
+        raise HTTPException(status_code=400, detail=f"No active session found for {payload.source_broker_name}")
+    src_cred = (
+        await db.execute(select(EncryptedCredential).where(EncryptedCredential.broker_account_id == src.id))
+    ).scalar_one_or_none()
+    if not src_cred or not src_cred.encrypted_session_token:
+        raise HTTPException(status_code=400, detail="No persisted session token available to clone")
+
+    token = cipher.decrypt(src_cred.encrypted_session_token)
+    restored = engine.zebu_auth.restore_session(
+        client_id=src.client_id,
+        actid=src.client_id,
+        vendor_code=src.vendor_code,
+        susertoken=token,
+        logged_in_at=src.last_login_at or datetime.now(IST),
+        expires_at=src.session_expires_at,
+        broker_name=payload.target_broker_name,
+    )
+    if not restored:
+        raise HTTPException(status_code=401, detail="Source session has expired past 06:00 AM IST")
+    await engine.market_data.start()
+    feed = await engine.sync_live_market_feed()
+    return {
+        "cloned": True,
+        "broker_name": payload.target_broker_name,
+        "user_id_masked": cipher.mask(src.client_id, visible_tail=3),
+        "expires_at": restored.expires_at.isoformat(),
+        "live_feed": feed,
+    }
+
+
+@router.get("/broker/live-state")
+async def get_broker_live_state(engine: TradingEngine = Depends(get_engine_dep)) -> Dict[str, Any]:
+    """Returns live Zebu OrderBook and PositionBook strictly from server state."""
+    if not engine.zebu_auth.is_connected:
+        return {"connected": False, "orders": [], "positions": []}
+    try:
+        orders = await engine.zebu_orders.get_order_book()
+        positions = await engine.zebu_orders.get_positions()
+        return {"connected": True, "orders": orders, "positions": positions}
+    except Exception as exc:
+        return {"connected": False, "orders": [], "positions": [], "error": str(exc)}
 
 
 # ================= F. STRATEGY SETTINGS =================

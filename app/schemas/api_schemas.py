@@ -12,16 +12,25 @@ class BrokerCredentialsInput(BaseModel):
     base_key: str = Field(..., min_length=1)
     totp_secret: str = Field(..., min_length=6)
     vendor_code: str = Field(..., min_length=2, max_length=64)
+    imei: str = Field(default="abc1234", max_length=64)
+    broker_name: str = Field(default="ZEBU_MAIN", max_length=32)
+
+
+class CloneSessionRequest(BaseModel):
+    source_broker_name: str = "ZEBU_MAIN"
+    target_broker_name: str = "ZEBU_PINE"
 
 
 class BrokerStatusResponse(BaseModel):
-    broker_name: str = "ZEBU"
+    broker_name: str = "ZEBU_MAIN"
     client_id: Optional[str] = None
+    user_id_masked: Optional[str] = None
     vendor_code: Optional[str] = None
     masked_base_key: Optional[str] = None
     is_connected: bool = False
     ws_connected: bool = False
     last_login_at: Optional[datetime] = None
+    expires_at: Optional[datetime] = None
 
 
 class GenerateLevelsRequest(BaseModel):

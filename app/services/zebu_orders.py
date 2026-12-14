@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 from app.services.zebu_auth import ZebuAuthService
@@ -13,20 +13,29 @@ class ZebuBrokerError(Exception):
     pass
 
 
+def round_to_tick(price: Decimal, tick_size: Decimal = Decimal("0.05")) -> Decimal:
+    if price <= 0:
+        return Decimal("0")
+    steps = (price / tick_size).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return (steps * tick_size).quantize(tick_size)
+
+
 class ZebuOrdersService:
     """
-    Zebu MYNT / NorenOMS REST order, account, and quote interface.
-    Implements PlaceOrder, ModifyOrder, CancelOrder, OrderBook, TradeBook,
-    PositionBook, Limits, SearchScrip, and GetQuotes.
+    Production Zebu MYNT / NorenOMS REST order & account client:
+    - Validates qty > 0 and qty % lot_size == 0
+    - Rounds prices to tick_size (0.05) or "0" for MKT
+    - Implements PlaceOrder, ModifyOrder, CancelOrder, SingleOrdHist, OrderBook, TradeBook, PositionBook, Limits, SearchScrip, GetQuotes
     """
 
     def __init__(self, auth: ZebuAuthService) -> None:
         self.auth = auth
 
-    def _require_client_id(self) -> str:
-        if not self.auth.session or not self.auth.is_connected:
-            raise ZebuBrokerError("Zebu broker session is not connected")
-        return self.auth.session.client_id
+    def _require_session(self) -> tuple[str, str]:
+        session = self.auth.get_active_session()
+        if not session:
+            raise ZebuBrokerError("Zebu broker session is not connected or expired")
+        return session.client_id, session.actid
 
     async def place_order(
         self,
@@ -40,15 +49,23 @@ class ZebuOrdersService:
         trigger_price: Decimal = Decimal("0"),
         retention: str = "DAY",
         remarks: str = "",
+        lot_size: int = 1,
+        tick_size: Decimal = Decimal("0.05"),
     ) -> Dict[str, Any]:
-        uid = self._require_client_id()
+        uid, actid = self._require_session()
+        if quantity <= 0:
+            raise ZebuBrokerError(f"Invalid order quantity: {quantity}")
+        if lot_size > 1 and (quantity % lot_size) != 0:
+            raise ZebuBrokerError(f"Quantity {quantity} is not a multiple of lot_size {lot_size}")
+
+        prc_str = "0" if price_type in ("MKT", "SL-MKT") else str(round_to_tick(Decimal(str(price)), tick_size))
         jdata: Dict[str, Any] = {
             "uid": uid,
-            "actid": uid,
+            "actid": actid,
             "exch": exchange,
             "tsym": tradingsymbol,
             "qty": str(quantity),
-            "prc": str(price),
+            "prc": prc_str,
             "prd": product_type,
             "trantype": transaction_type,
             "prctyp": price_type,
@@ -56,15 +73,29 @@ class ZebuOrdersService:
             "dscqty": "0",
             "ordersource": "API",
         }
-        if trigger_price and trigger_price > 0:
-            jdata["trgprc"] = str(trigger_price)
+        if trigger_price and Decimal(str(trigger_price)) > 0:
+            jdata["trgprc"] = str(round_to_tick(Decimal(str(trigger_price)), tick_size))
         if remarks:
             jdata["remarks"] = remarks[:50]
 
         res = await self.auth.post_authenticated("PlaceOrder", jdata)
         if not isinstance(res, dict) or res.get("stat") != "Ok":
-            raise ZebuBrokerError(f"PlaceOrder failed: {res}")
+            emsg = res.get("emsg") if isinstance(res, dict) else str(res)
+            raise ZebuBrokerError(f"PlaceOrder failed: {emsg}")
         return res
+
+    async def get_single_order_history(self, broker_order_id: str) -> List[Dict[str, Any]]:
+        """Calls POST /SingleOrdHist to inspect immediate exchange rejection, fillshares, and avgprc."""
+        uid, _ = self._require_session()
+        res = await self.auth.post_authenticated(
+            "SingleOrdHist",
+            {"uid": uid, "norenordno": str(broker_order_id)},
+        )
+        if isinstance(res, list):
+            return res
+        if isinstance(res, dict) and res.get("stat") == "Not_Ok":
+            return []
+        return []
 
     async def modify_order(
         self,
@@ -75,78 +106,81 @@ class ZebuOrdersService:
         price_type: str,
         price: Decimal = Decimal("0"),
         trigger_price: Decimal = Decimal("0"),
+        tick_size: Decimal = Decimal("0.05"),
     ) -> Dict[str, Any]:
-        uid = self._require_client_id()
+        uid, _ = self._require_session()
+        prc_str = "0" if price_type in ("MKT", "SL-MKT") else str(round_to_tick(Decimal(str(price)), tick_size))
         jdata: Dict[str, Any] = {
             "uid": uid,
-            "norenordno": broker_order_id,
+            "norenordno": str(broker_order_id),
             "exch": exchange,
             "tsym": tradingsymbol,
             "qty": str(quantity),
             "prctyp": price_type,
-            "prc": str(price),
+            "prc": prc_str,
         }
-        if trigger_price and trigger_price > 0:
-            jdata["trgprc"] = str(trigger_price)
+        if trigger_price and Decimal(str(trigger_price)) > 0:
+            jdata["trgprc"] = str(round_to_tick(Decimal(str(trigger_price)), tick_size))
 
         res = await self.auth.post_authenticated("ModifyOrder", jdata)
         if not isinstance(res, dict) or res.get("stat") != "Ok":
-            raise ZebuBrokerError(f"ModifyOrder failed: {res}")
+            emsg = res.get("emsg") if isinstance(res, dict) else str(res)
+            raise ZebuBrokerError(f"ModifyOrder failed: {emsg}")
         return res
 
     async def cancel_order(self, broker_order_id: str) -> Dict[str, Any]:
-        uid = self._require_client_id()
+        uid, _ = self._require_session()
         res = await self.auth.post_authenticated(
             "CancelOrder",
-            {"uid": uid, "norenordno": broker_order_id},
+            {"uid": uid, "norenordno": str(broker_order_id)},
         )
         if not isinstance(res, dict) or res.get("stat") != "Ok":
-            raise ZebuBrokerError(f"CancelOrder failed: {res}")
+            emsg = res.get("emsg") if isinstance(res, dict) else str(res)
+            raise ZebuBrokerError(f"CancelOrder failed: {emsg}")
         return res
 
     async def get_order_book(self) -> List[Dict[str, Any]]:
-        uid = self._require_client_id()
+        uid, _ = self._require_session()
         res = await self.auth.post_authenticated("OrderBook", {"uid": uid})
         if isinstance(res, list):
             return res
         if isinstance(res, dict) and res.get("stat") == "Not_Ok":
-            # Noren returns Not_Ok when no orders exist for the day
             if "no data" in str(res.get("emsg", "")).lower():
                 return []
-            raise ZebuBrokerError(f"OrderBook failed: {res}")
+            raise ZebuBrokerError(f"OrderBook failed: {res.get('emsg', res)}")
         return []
 
     async def get_trade_book(self) -> List[Dict[str, Any]]:
-        uid = self._require_client_id()
-        res = await self.auth.post_authenticated("TradeBook", {"uid": uid, "actid": uid})
+        uid, actid = self._require_session()
+        res = await self.auth.post_authenticated("TradeBook", {"uid": uid, "actid": actid})
         if isinstance(res, list):
             return res
         if isinstance(res, dict) and res.get("stat") == "Not_Ok":
             if "no data" in str(res.get("emsg", "")).lower():
                 return []
-            raise ZebuBrokerError(f"TradeBook failed: {res}")
+            raise ZebuBrokerError(f"TradeBook failed: {res.get('emsg', res)}")
         return []
 
     async def get_positions(self) -> List[Dict[str, Any]]:
-        uid = self._require_client_id()
-        res = await self.auth.post_authenticated("PositionBook", {"uid": uid, "actid": uid})
+        uid, actid = self._require_session()
+        res = await self.auth.post_authenticated("PositionBook", {"uid": uid, "actid": actid})
         if isinstance(res, list):
             return res
         if isinstance(res, dict) and res.get("stat") == "Not_Ok":
             if "no data" in str(res.get("emsg", "")).lower():
                 return []
-            raise ZebuBrokerError(f"PositionBook failed: {res}")
+            raise ZebuBrokerError(f"PositionBook failed: {res.get('emsg', res)}")
         return []
 
     async def get_limits(self) -> Dict[str, Any]:
-        uid = self._require_client_id()
-        res = await self.auth.post_authenticated("Limits", {"uid": uid, "actid": uid})
+        uid, actid = self._require_session()
+        res = await self.auth.post_authenticated("Limits", {"uid": uid, "actid": actid})
         if isinstance(res, dict) and res.get("stat") == "Ok":
             return res
         raise ZebuBrokerError(f"Limits failed: {res}")
 
     async def search_scrip(self, exchange: str, search_text: str) -> List[Dict[str, Any]]:
-        uid = self._require_client_id()
+        uid, _ = self._require_session()
         res = await self.auth.post_authenticated(
             "SearchScrip",
             {"uid": uid, "exch": exchange, "stext": search_text},
@@ -156,10 +190,10 @@ class ZebuOrdersService:
         return []
 
     async def get_quotes(self, exchange: str, token: str) -> Dict[str, Any]:
-        uid = self._require_client_id()
+        uid, _ = self._require_session()
         res = await self.auth.post_authenticated(
             "GetQuotes",
-            {"uid": uid, "exch": exchange, "token": token},
+            {"uid": uid, "exch": exchange, "token": str(token)},
         )
         if isinstance(res, dict) and res.get("stat") == "Ok":
             return res

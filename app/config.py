@@ -26,10 +26,27 @@ class Settings(BaseSettings):
     # Zebu MYNT / NorenOMS official endpoints
     zebu_rest_url: str = "https://go.mynt.in/NorenWClientTP"
     zebu_ws_url: str = "wss://go.mynt.in/NorenWSTP/"
+    symbol_masters_base_url: str = "https://api.shoonya.com"
+
+    # Optional static-IP egress proxy for Zebu REST calls (e.g., http://user:pass@static-ip:port)
+    zebu_http_proxy: str = ""
+    zebu_https_proxy: str = ""
 
     market_data_stale_seconds: int = 15
     max_order_retries: int = 3
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    @property
+    def effective_zebu_proxy(self) -> str | None:
+        import os
+        proxy = (
+            self.zebu_https_proxy
+            or self.zebu_http_proxy
+            or os.getenv("HTTPS_PROXY")
+            or os.getenv("HTTP_PROXY")
+            or ""
+        ).strip()
+        return proxy or None
 
     @property
     def cors_origin_list(self) -> List[str]:

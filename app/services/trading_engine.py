@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timezone
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -15,7 +16,9 @@ from app.config import get_settings
 from app.models.entities import (
     ActivePositionRecord,
     AuditLogRecord,
+    BrokerAccount,
     DailyPnLRecord,
+    EncryptedCredential,
     ExcelReferencePrice,
     ExecutionRecord,
     GeneratedLevelSeriesRecord,
@@ -27,6 +30,7 @@ from app.models.entities import (
     TradingSignalRecord,
     TradingStrategy,
 )
+from app.security.encryption import CredentialCipher
 from app.services.excel_engine import (
     ExcelCalculationEngine,
     ExcelSeriesType,
@@ -44,6 +48,7 @@ from app.services.order_manager import OrderManager
 from app.services.pine_signal_engine import EntrySignal, PineSignalEngine, PineStrategyParams
 from app.services.reconciliation import ReconciliationReport, ReconciliationService
 from app.services.risk_manager import RiskLimits, RiskManager
+from app.services.symbol_master import SymbolMasterService
 from app.services.zebu_auth import ZebuAuthService
 from app.services.zebu_market_data import MarketTick, ZebuMarketDataService
 from app.services.zebu_orders import ZebuOrdersService
@@ -98,6 +103,7 @@ class TradingEngine:
         self.ws_hub = ws_hub
 
         self.excel_engine = ExcelCalculationEngine()
+        self.symbol_master = SymbolMasterService()
         self.zebu_auth = ZebuAuthService()
         self.zebu_orders = ZebuOrdersService(self.zebu_auth)
         self.market_data = ZebuMarketDataService(self.zebu_auth)
@@ -114,13 +120,77 @@ class TradingEngine:
         self.last_spot_price: Optional[Decimal] = None
         self.last_tick_time: Optional[datetime] = None
         self._had_open_position_prev: bool = False
+        self._tick_lock = asyncio.Lock()
+        self._monitor_task: Optional[asyncio.Task] = None
+        self._last_premarket_reset_date: Optional[date] = None
 
-        self.market_data.set_callbacks(on_tick=self.on_market_tick)
+        self.market_data.set_callbacks(
+            on_tick=self.on_market_tick,
+            on_quote_batch=self._on_quote_batch,
+        )
 
-    async def startup(self) -> None:
-        """Loads default strategy, reconciles open positions from DB/broker, and prepares engine."""
+    async def _on_quote_batch(self, batch: List[Dict[str, Any]]) -> None:
+        await self.ws_hub.broadcast("quotes_batch", {"quotes": batch})
+
+    async def stop_background_tasks(self) -> None:
+        if self._monitor_task is not None:
+            self._monitor_task.cancel()
+            try:
+                await self._monitor_task
+            except asyncio.CancelledError:
+                pass
+            self._monitor_task = None
+        await self.market_data.stop()
+
+    async def startup(self, cipher: Optional[CredentialCipher] = None) -> None:
+        """
+        Loads default strategy, restores any unexpired persisted Zebu session (< 06:00 IST),
+        reconciles open positions from DB/broker, and launches fallback monitor & 08:45 IST reset loop.
+        """
         async with self.session_factory() as db:
-            # Ensure default strategy exists
+            # 1. Restore unexpired persisted Zebu session automatically on startup
+            if cipher is not None:
+                acc = (
+                    await db.execute(
+                        select(BrokerAccount)
+                        .where(BrokerAccount.is_connected == True)  # noqa: E712
+                        .order_by(desc(BrokerAccount.updated_at), desc(BrokerAccount.id))
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if acc and acc.session_expires_at:
+                    exp = (
+                        acc.session_expires_at
+                        if acc.session_expires_at.tzinfo
+                        else acc.session_expires_at.replace(tzinfo=timezone.utc)
+                    )
+                    if datetime.now(timezone.utc) < exp:
+                        cred = (
+                            await db.execute(
+                                select(EncryptedCredential).where(EncryptedCredential.broker_account_id == acc.id)
+                            )
+                        ).scalar_one_or_none()
+                        if cred and cred.encrypted_session_token:
+                            try:
+                                token = cipher.decrypt(cred.encrypted_session_token)
+                                restored = self.zebu_auth.restore_session(
+                                    client_id=acc.client_id,
+                                    actid=acc.client_id,
+                                    vendor_code=acc.vendor_code,
+                                    susertoken=token,
+                                    logged_in_at=acc.last_login_at or datetime.now(timezone.utc),
+                                    expires_at=exp,
+                                    broker_name=acc.broker_name,
+                                )
+                                if restored:
+                                    logger.info("Restored unexpired Zebu session for %s on startup", acc.client_id)
+                            except Exception as exc:
+                                logger.warning("Could not restore persisted Zebu session: %s", exc)
+                    else:
+                        acc.is_connected = False
+                        await db.commit()
+
+            # 2. Ensure default strategy exists
             res = await db.execute(select(TradingStrategy).order_by(TradingStrategy.id).limit(1))
             strat = res.scalar_one_or_none()
             if strat is None:
@@ -205,6 +275,47 @@ class TradingEngine:
                 )
 
             self.engine_status = "RUNNING" if report.ok else "SUSPENDED"
+
+        # If Zebu session was restored, start WS feed & re-subscribe active instrument
+        if self.zebu_auth.is_connected:
+            await self.market_data.start()
+            await self.sync_live_market_feed()
+
+        # Start 1-second fallback monitor + 08:45 AM IST pre-market reset loop
+        if self._monitor_task is None:
+            self._monitor_task = asyncio.create_task(self._background_monitor_loop(), name="engine-monitor-1s")
+
+    async def _background_monitor_loop(self) -> None:
+        """1-second fallback monitor for square-off, session expiry, and 08:45 AM IST pre-market reset."""
+        while True:
+            try:
+                await asyncio.sleep(1.0)
+                now_ist = datetime.now(IST)
+                # Daily 08:45 AM IST pre-market reset
+                if now_ist.hour == 8 and now_ist.minute == 45 and self._last_premarket_reset_date != now_ist.date():
+                    self._last_premarket_reset_date = now_ist.date()
+                    self.market_data.flush_intraday_cache()
+                    await self.symbol_master.sync_all()
+                    if self.zebu_auth.is_connected:
+                        await self.sync_live_market_feed()
+
+                # Auto-check 06:00 AM IST session expiry
+                self.zebu_auth.get_active_session()
+
+                # Fallback time-based square-off check even if market ticks go quiet
+                if self.pine_engine and self.active_trades and self.pine_engine.is_in_exit_session(now_ist):
+                    for trade_id, rt in list(self.active_trades.items()):
+                        await self._close_trade(
+                            trade_id=trade_id,
+                            exit_price=self.last_spot_price or rt.current_market_price,
+                            exit_reason="TIME_SQUARE_OFF",
+                            final_state=TradeLifecycleState.CLOSED_TIME_EXIT,
+                            timestamp=now_ist,
+                        )
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("Monitor loop error: %s", exc)
 
     def _apply_strategy(self, strat: TradingStrategy) -> None:
         self.strategy = strat
@@ -321,11 +432,15 @@ class TradingEngine:
 
     async def on_market_tick(self, tick: MarketTick) -> List[Dict[str, Any]]:
         """
-        Main real-time tick handler:
+        Main real-time tick handler protected by an asyncio.Lock (single-flight guard):
         1. Updates active trades & executes sequential Excel level transitions / SL / Final Target / Time Exit.
         2. Evaluates Pine entry conditions when flat & risk checks pass.
         3. Broadcasts live state over WebSocket.
         """
+        async with self._tick_lock:
+            return await self._on_market_tick_locked(tick)
+
+    async def _on_market_tick_locked(self, tick: MarketTick) -> List[Dict[str, Any]]:
         if not self.strategy or not self.pine_engine:
             return []
 
