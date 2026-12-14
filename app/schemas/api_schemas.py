@@ -21,15 +21,6 @@ class CloneSessionRequest(BaseModel):
     target_broker_name: str = "ZEBU_PINE"
 
 
-class OAuthConfigInput(BaseModel):
-    oauth_client_id: str = Field(..., min_length=2, max_length=64)  # e.g. Z69661_U
-    oauth_secret: str = Field(..., min_length=8)
-
-
-class OAuthExchangeCodeInput(BaseModel):
-    code: str = Field(..., min_length=4)
-
-
 class BrokerStatusResponse(BaseModel):
     broker_name: str = "ZEBU_MAIN"
     client_id: Optional[str] = None

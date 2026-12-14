@@ -172,19 +172,28 @@ class TradingEngine:
                         ).scalar_one_or_none()
                         if cred and cred.encrypted_session_token:
                             try:
-                                token = cipher.decrypt(cred.encrypted_session_token)
-                                restored = self.zebu_auth.restore_session(
-                                    client_id=acc.client_id,
-                                    actid=acc.client_id,
-                                    vendor_code=acc.vendor_code,
-                                    susertoken=token,
-                                    logged_in_at=acc.last_login_at or datetime.now(timezone.utc),
-                                    expires_at=exp,
-                                    broker_name=acc.broker_name,
-                                    auth_mode="OAUTH" if acc.broker_name == "ZEBU_OAUTH" else "QUICKAUTH",
-                                )
-                                if restored:
-                                    logger.info("Restored unexpired Zebu session for %s on startup", acc.client_id)
+                                raw_sess = cipher.decrypt(cred.encrypted_session_token)
+                                uid_val = acc.client_id
+                                actid_val = acc.client_id
+                                token_val = raw_sess
+                                if raw_sess.startswith("{"):
+                                    import json as _json
+                                    parsed = _json.loads(raw_sess)
+                                    uid_val = str(parsed.get("uid") or acc.client_id)
+                                    actid_val = str(parsed.get("actid") or uid_val)
+                                    token_val = str(parsed.get("susertoken") or "")
+                                if token_val:
+                                    restored = self.zebu_auth.restore_session(
+                                        client_id=uid_val,
+                                        actid=actid_val,
+                                        vendor_code=acc.vendor_code,
+                                        susertoken=token_val,
+                                        logged_in_at=acc.last_login_at or datetime.now(timezone.utc),
+                                        expires_at=exp,
+                                        broker_name=acc.broker_name,
+                                    )
+                                    if restored:
+                                        logger.info("Restored unexpired Zebu session for %s on startup", uid_val)
                             except Exception as exc:
                                 logger.warning("Could not restore persisted Zebu session: %s", exc)
                     else:

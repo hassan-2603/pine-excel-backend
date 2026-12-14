@@ -6,7 +6,6 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import RedirectResponse
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,8 +27,6 @@ from app.schemas.api_schemas import (
     BrokerStatusResponse,
     CloneSessionRequest,
     GenerateLevelsRequest,
-    OAuthConfigInput,
-    OAuthExchangeCodeInput,
     ReplayBatchRequest,
     StrategyUpdateRequest,
 )
@@ -457,23 +454,24 @@ async def save_broker_credentials(
     cipher: CredentialCipher = Depends(get_cipher_dep),
     db: AsyncSession = Depends(get_db_session),
 ) -> Dict[str, Any]:
-    norm_client_id = payload.client_id.strip().upper()
-    norm_vendor_code = payload.vendor_code.strip().upper()
+    norm_client_id = payload.client_id.strip()
+    norm_vendor_code = payload.vendor_code.strip()
     acc = (
         await db.execute(select(BrokerAccount).where(BrokerAccount.client_id == norm_client_id))
     ).scalar_one_or_none()
     if acc is None:
-        acc = BrokerAccount(client_id=norm_client_id, vendor_code=norm_vendor_code)
+        acc = BrokerAccount(broker_name=payload.broker_name, client_id=norm_client_id, vendor_code=norm_vendor_code)
         db.add(acc)
         await db.flush()
     else:
+        acc.broker_name = payload.broker_name
         acc.vendor_code = norm_vendor_code
 
     cred = (
         await db.execute(select(EncryptedCredential).where(EncryptedCredential.broker_account_id == acc.id))
     ).scalar_one_or_none()
 
-    enc_pwd = cipher.encrypt(payload.password.strip())
+    enc_pwd = cipher.encrypt(payload.password)
     enc_base = cipher.encrypt(payload.base_key.strip())
     enc_totp = cipher.encrypt(payload.totp_secret.strip())
 
@@ -536,10 +534,13 @@ async def connect_broker(
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Zebu connection failed: {exc}")
 
+    import json as _json
     acc.is_connected = True
     acc.last_login_at = session.logged_in_at
     acc.session_expires_at = session.expires_at
-    cred.encrypted_session_token = cipher.encrypt(session.susertoken)
+    cred.encrypted_session_token = cipher.encrypt(
+        _json.dumps({"uid": session.client_id, "actid": session.actid, "susertoken": session.susertoken})
+    )
     await db.commit()
     await engine.market_data.start()
     feed_info = await engine.sync_live_market_feed()
@@ -570,152 +571,6 @@ async def disconnect_broker(
 @router.post("/broker/test")
 async def test_broker_connection(engine: TradingEngine = Depends(get_engine_dep)) -> Dict[str, Any]:
     return await engine.zebu_auth.test_connection()
-
-
-@router.post("/broker/oauth/config")
-async def save_oauth_config(
-    payload: OAuthConfigInput,
-    cipher: CredentialCipher = Depends(get_cipher_dep),
-    db: AsyncSession = Depends(get_db_session),
-) -> Dict[str, Any]:
-    """Saves Zebu OAuth 2.0 Client ID (e.g. Z69661_U) & encrypted Secret Code and returns the official authorize URL."""
-    oauth_cid = payload.oauth_client_id.strip().upper()
-    base_uid = oauth_cid[:-2] if oauth_cid.endswith("_U") else oauth_cid
-
-    acc = (
-        await db.execute(select(BrokerAccount).where(BrokerAccount.client_id == base_uid))
-    ).scalar_one_or_none()
-    if acc is None:
-        acc = BrokerAccount(broker_name="ZEBU_OAUTH", client_id=base_uid, vendor_code=oauth_cid)
-        db.add(acc)
-        await db.flush()
-    else:
-        acc.broker_name = "ZEBU_OAUTH"
-        acc.vendor_code = oauth_cid
-
-    cred = (
-        await db.execute(select(EncryptedCredential).where(EncryptedCredential.broker_account_id == acc.id))
-    ).scalar_one_or_none()
-
-    enc_secret = cipher.encrypt(payload.oauth_secret.strip())
-    if cred is None:
-        db.add(
-            EncryptedCredential(
-                broker_account_id=acc.id,
-                encrypted_password=cipher.encrypt("OAUTH"),
-                encrypted_base_key=enc_secret,
-                encrypted_totp_secret=cipher.encrypt("OAUTH"),
-            )
-        )
-    else:
-        cred.encrypted_base_key = enc_secret
-
-    db.add(
-        AuditLogRecord(
-            actor="USER",
-            action="SAVE_ZEBU_OAUTH_CONFIG",
-            entity_type="BROKER_ACCOUNT",
-            entity_id=base_uid,
-            payload={"oauth_client_id": oauth_cid},
-        )
-    )
-    await db.commit()
-    auth_url = f"https://go.mynt.in/OAuthlogin/authorize/oauth?client_id={oauth_cid}"
-    return {
-        "status": "saved",
-        "oauth_client_id": oauth_cid,
-        "masked_secret": cipher.mask(payload.oauth_secret.strip()),
-        "authorize_url": auth_url,
-    }
-
-
-async def _complete_oauth_exchange(
-    code: str,
-    engine: TradingEngine,
-    cipher: CredentialCipher,
-    db: AsyncSession,
-) -> Dict[str, Any]:
-    acc = (
-        await db.execute(
-            select(BrokerAccount)
-            .where(BrokerAccount.broker_name == "ZEBU_OAUTH")
-            .order_by(desc(BrokerAccount.updated_at), desc(BrokerAccount.id))
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if not acc:
-        acc = (
-            await db.execute(select(BrokerAccount).order_by(desc(BrokerAccount.updated_at), desc(BrokerAccount.id)).limit(1))
-        ).scalar_one_or_none()
-    if not acc:
-        raise HTTPException(status_code=400, detail="Save your Zebu OAuth Client ID and Secret Code first")
-
-    cred = (
-        await db.execute(select(EncryptedCredential).where(EncryptedCredential.broker_account_id == acc.id))
-    ).scalar_one_or_none()
-    if not cred:
-        raise HTTPException(status_code=400, detail="Encrypted OAuth secret not found")
-
-    secret = cipher.decrypt(cred.encrypted_base_key)
-    oauth_cid = acc.vendor_code if acc.vendor_code.endswith("_U") else f"{acc.client_id}_U"
-
-    try:
-        session = await engine.zebu_auth.exchange_oauth_code(
-            oauth_client_id=oauth_cid,
-            oauth_secret=secret,
-            code=code,
-            broker_name="ZEBU_OAUTH",
-        )
-    except ZebuAuthError as exc:
-        raise HTTPException(status_code=401, detail=str(exc))
-
-    acc.broker_name = "ZEBU_OAUTH"
-    acc.client_id = session.client_id
-    acc.is_connected = True
-    acc.last_login_at = session.logged_in_at
-    acc.session_expires_at = session.expires_at
-    cred.encrypted_session_token = cipher.encrypt(session.susertoken)
-    await db.commit()
-
-    await engine.market_data.start()
-    feed_info = await engine.sync_live_market_feed()
-    return {
-        "connected": True,
-        "auth_mode": "OAUTH",
-        "client_id": session.client_id,
-        "expires_at": session.expires_at.isoformat(),
-        "live_feed": feed_info,
-    }
-
-
-@router.get("/broker/oauth/callback")
-async def zebu_oauth_callback(
-    code: Optional[str] = Query(default=None),
-    engine: TradingEngine = Depends(get_engine_dep),
-    cipher: CredentialCipher = Depends(get_cipher_dep),
-    db: AsyncSession = Depends(get_db_session),
-):
-    """Official Zebu OAuth redirect target: exchanges ?code=... for access token and redirects to frontend."""
-    frontend_url = "https://pine-excel-frontend.vercel.app"
-    if not code:
-        return RedirectResponse(url=f"{frontend_url}/?oauth=missing_code")
-    try:
-        await _complete_oauth_exchange(code, engine, cipher, db)
-        return RedirectResponse(url=f"{frontend_url}/?oauth=success")
-    except HTTPException as exc:
-        from urllib.parse import quote
-        return RedirectResponse(url=f"{frontend_url}/?oauth=error&msg={quote(str(exc.detail))}")
-
-
-@router.post("/broker/oauth/exchange-code")
-async def zebu_oauth_exchange_code(
-    payload: OAuthExchangeCodeInput,
-    engine: TradingEngine = Depends(get_engine_dep),
-    cipher: CredentialCipher = Depends(get_cipher_dep),
-    db: AsyncSession = Depends(get_db_session),
-) -> Dict[str, Any]:
-    """Manual fallback to exchange an OAuth ?code=... pasted by the user."""
-    return await _complete_oauth_exchange(payload.code, engine, cipher, db)
 
 
 @router.post("/broker/reconcile")
