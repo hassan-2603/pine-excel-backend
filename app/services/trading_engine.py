@@ -253,11 +253,14 @@ class TradingEngine:
             negative_reference_price=negative_reference_price,
         )
 
-        # Update Pine ML if this is the active strategy's index reference price
+        # Update Pine ML if this matches the active strategy's instrument & series
         if (
             self.pine_engine
-            and reference_price_type == ReferencePriceType.INDEX_PREV_CLOSE
             and instrument.upper().strip() == self.pine_engine.spec.symbol
+            and (
+                self.strategy is None
+                or series_type.value == self.strategy.excel_series_type
+            )
         ):
             self.pine_engine.set_previous_day_close(reference_price, t_date)
 
@@ -374,10 +377,15 @@ class TradingEngine:
         has_open = len(self.active_trades) > 0
         if not has_open and tick.symbol.upper() == self.strategy.instrument.upper():
             series_type = ExcelSeriesType(self.strategy.excel_series_type)
+            expected_ref_type = (
+                ReferencePriceType.OPTION_PREV_CLOSE
+                if series_type in (ExcelSeriesType.OPTION_PREMIUM_CORE, ExcelSeriesType.OPTION_PREMIUM_EXTENDED)
+                else ReferencePriceType.INDEX_PREV_CLOSE
+            )
             try:
                 level_set = self.excel_engine.get_active_levels(
                     instrument=self.strategy.instrument,
-                    reference_price_type=ReferencePriceType.INDEX_PREV_CLOSE,
+                    reference_price_type=expected_ref_type,
                     series_type=series_type,
                     expected_trading_date=tick.exchange_timestamp.astimezone(IST).date(),
                 )
