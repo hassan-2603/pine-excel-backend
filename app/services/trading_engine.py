@@ -123,6 +123,9 @@ class TradingEngine:
         self._tick_lock = asyncio.Lock()
         self._monitor_task: Optional[asyncio.Task] = None
         self._last_premarket_reset_date: Optional[date] = None
+        # Live 1-minute OHLC candle buffers for dashboard indices (NIFTY & SENSEX)
+        self._index_candles: Dict[str, List[Dict[str, Any]]] = {"NIFTY": [], "SENSEX": []}
+        self._index_quotes: Dict[str, Dict[str, Any]] = {}
 
         self.market_data.set_callbacks(
             on_tick=self.on_market_tick,
@@ -532,6 +535,12 @@ class TradingEngine:
 
         self._had_open_position_prev = len(self.active_trades) > 0
 
+        # Update live 1-minute OHLC candle for NIFTY / SENSEX dashboard charts
+        sym_u = tick.symbol.upper()
+        latest_candle = None
+        if sym_u in ("NIFTY", "SENSEX"):
+            latest_candle = self._record_index_tick(sym_u, tick.ltp, tick.prev_close, tick.exchange_timestamp)
+
         active_mtm = {}
         for tid, rt in self.active_trades.items():
             mult = Decimal("1") if rt.direction == TradeDirection.BUY else Decimal("-1")
@@ -546,14 +555,80 @@ class TradingEngine:
             {
                 "symbol": tick.symbol,
                 "ltp": str(tick.ltp),
+                "prev_close": str(tick.prev_close) if tick.prev_close is not None else self._index_quotes.get(sym_u, {}).get("prev_close"),
                 "timestamp": tick.exchange_timestamp.isoformat(),
                 "active_trade_count": len(self.active_trades),
                 "bp1": str(self.pine_engine.bp1) if self.pine_engine.bp1 else None,
                 "sp1": str(self.pine_engine.sp1) if self.pine_engine.sp1 else None,
                 "active_mtm": active_mtm,
+                "candle": latest_candle,
             },
         )
         return actions_taken
+
+    def _record_index_tick(
+        self,
+        symbol: str,
+        ltp: Decimal,
+        prev_close: Optional[Decimal],
+        ts: datetime,
+    ) -> Dict[str, Any]:
+        px = float(ltp)
+        # Floor timestamp to 1-minute bucket (IST-shifted unix seconds for lightweight-charts display)
+        ist_dt = ts.astimezone(IST)
+        bucket_ts = int(ist_dt.replace(second=0, microsecond=0).timestamp()) + (5 * 3600 + 30 * 60)
+
+        candles = self._index_candles.setdefault(symbol, [])
+        if candles and candles[-1]["time"] == bucket_ts:
+            c = candles[-1]
+            c["high"] = max(c["high"], px)
+            c["low"] = min(c["low"], px)
+            c["close"] = px
+            latest = c
+        else:
+            latest = {"time": bucket_ts, "open": px, "high": px, "low": px, "close": px}
+            candles.append(latest)
+            if len(candles) > 400:
+                del candles[:-400]
+
+        prev_q = self._index_quotes.get(symbol, {})
+        pc = str(prev_close) if (prev_close is not None and prev_close > 0) else prev_q.get("prev_close")
+        self._index_quotes[symbol] = {
+            "symbol": symbol,
+            "ltp": str(ltp),
+            "prev_close": pc,
+            "updated_at": ist_dt.isoformat(),
+        }
+        return dict(latest)
+
+    def get_live_indices_snapshot(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for sym in ("NIFTY", "SENSEX"):
+            q = self._index_quotes.get(sym, {})
+            ltp_str = q.get("ltp")
+            pc_str = q.get("prev_close")
+            change = None
+            change_pct = None
+            if ltp_str and pc_str:
+                try:
+                    ltp_d = Decimal(ltp_str)
+                    pc_d = Decimal(pc_str)
+                    if pc_d > 0:
+                        diff = ltp_d - pc_d
+                        change = str(diff.quantize(Decimal("0.01")))
+                        change_pct = str(((diff / pc_d) * Decimal("100")).quantize(Decimal("0.01")))
+                except Exception:
+                    pass
+            out[sym] = {
+                "symbol": sym,
+                "ltp": ltp_str,
+                "prev_close": pc_str,
+                "change": change,
+                "change_pct": change_pct,
+                "updated_at": q.get("updated_at"),
+                "candles": list(self._index_candles.get(sym, [])),
+            }
+        return out
 
     async def sync_live_market_feed(self) -> Dict[str, Any]:
         """
@@ -583,6 +658,24 @@ class TradingEngine:
             return {"subscribed": False, "reason": f"Could not resolve Zebu token for {spec.symbol}"}
 
         await self.market_data.subscribe(exch, token, spec.symbol)
+
+        # Always subscribe BOTH NIFTY (NSE|26000) and SENSEX (BSE|1) for Dashboard live prices & candle charts
+        always_indices = [("NSE", "26000", "NIFTY"), ("BSE", "1", "SENSEX")]
+        await self.market_data.subscribe_many(always_indices)
+        for idx_exch, idx_tok, idx_sym in always_indices:
+            try:
+                iq = await self.zebu_orders.get_quotes(idx_exch, idx_tok)
+                ilp = iq.get("lp")
+                ipc = iq.get("c")
+                if ilp and Decimal(str(ilp)) > 0:
+                    self._record_index_tick(
+                        idx_sym,
+                        Decimal(str(ilp)),
+                        Decimal(str(ipc)) if ipc and Decimal(str(ipc)) > 0 else None,
+                        datetime.now(IST),
+                    )
+            except Exception:
+                pass
 
         bootstrapped_ml = None
         bootstrapped_ltp = None

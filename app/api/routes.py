@@ -104,6 +104,12 @@ async def get_dashboard(
     }
 
 
+@router.get("/market/live-indices")
+async def get_live_indices(engine: TradingEngine = Depends(get_engine_dep)) -> Dict[str, Any]:
+    """Returns live NIFTY & SENSEX LTP, change, and 1-minute OHLC candles for the Dashboard chart."""
+    return engine.get_live_indices_snapshot()
+
+
 # ================= B. EXCEL LEVEL MONITOR =================
 
 @router.post("/levels/generate")
