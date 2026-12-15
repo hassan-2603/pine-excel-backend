@@ -457,7 +457,8 @@ class TradingEngine:
         if not self.strategy or not self.pine_engine:
             return []
 
-        self.last_spot_price = tick.ltp
+        if tick.symbol.upper() == self.strategy.instrument.upper():
+            self.last_spot_price = tick.ltp
         self.last_tick_time = tick.exchange_timestamp
         actions_taken: List[Dict[str, Any]] = []
 
