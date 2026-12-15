@@ -313,6 +313,188 @@ async def get_trade_history(
     return result
 
 
+@router.get("/trades/{trade_id}/journey")
+async def get_trade_journey(
+    trade_id: str,
+    db: AsyncSession = Depends(get_db_session),
+) -> Dict[str, Any]:
+    """Returns initial target/SL, ordered steps covered, and per-step + cumulative P&L for a single trade."""
+    t = (
+        await db.execute(select(ActivePositionRecord).where(ActivePositionRecord.trade_id == trade_id))
+    ).scalar_one_or_none()
+    if t is None:
+        raise HTTPException(status_code=404, detail=f"Trade {trade_id} not found")
+
+    transitions = (
+        await db.execute(
+            select(TradeStateTransitionRecord)
+            .where(TradeStateTransitionRecord.trade_id == trade_id)
+            .order_by(TradeStateTransitionRecord.transition_seq)
+        )
+    ).scalars().all()
+
+    # Reconstruct initial Excel level, initial SL, and initial Target accurately
+    from app.services.excel_engine import ExcelCalculationEngine
+
+    initial_level_price = t.current_level_price
+    initial_level_label = f"L{t.initial_level_index}"
+    initial_stop_loss = t.active_stop_loss
+    initial_target = t.next_target
+
+    try:
+        series_type = ExcelSeriesType(t.series_type)
+        ref_type = (
+            ReferencePriceType.OPTION_PREV_CLOSE
+            if series_type in (ExcelSeriesType.OPTION_PREMIUM_CORE, ExcelSeriesType.OPTION_PREMIUM_EXTENDED)
+            else ReferencePriceType.INDEX_PREV_CLOSE
+        )
+        ls = ExcelCalculationEngine().generate(
+            instrument=t.instrument,
+            reference_price=t.reference_price,
+            series_type=series_type,
+            reference_price_type=ref_type,
+            trading_date=t.entry_time.astimezone(IST).date(),
+        )
+        ladder = ls.unified_ladder
+        if 0 <= t.initial_level_index < len(ladder):
+            initial_level_price = ladder[t.initial_level_index].price
+            initial_level_label = ladder[t.initial_level_index].label
+            if t.direction == "BUY":
+                if t.initial_level_index + 1 < len(ladder):
+                    initial_target = ladder[t.initial_level_index + 1].price
+                if t.initial_level_index - 1 >= 0:
+                    initial_stop_loss = ladder[t.initial_level_index - 1].price
+            else:
+                if t.initial_level_index - 1 >= 0:
+                    initial_target = ladder[t.initial_level_index - 1].price
+                if t.initial_level_index + 1 < len(ladder):
+                    initial_stop_loss = ladder[t.initial_level_index + 1].price
+    except Exception:
+        pass
+
+    # If transitions exist, the very first transition holds the exact initial SL and initial Target
+    if transitions:
+        initial_stop_loss = transitions[0].old_stop_loss
+        if transitions[0].old_target is not None:
+            initial_target = transitions[0].old_target
+
+    mult = Decimal("1") if t.direction == "BUY" else Decimal("-1")
+    qty = Decimal(t.filled_quantity or t.quantity)
+
+    steps: List[Dict[str, Any]] = [
+        {
+            "step_no": 0,
+            "event_type": "ENTRY",
+            "title": "Trade Entry",
+            "timestamp": t.entry_time.isoformat(),
+            "price": str(t.entry_price),
+            "level_price": str(initial_level_price),
+            "level_label": initial_level_label,
+            "old_stop_loss": None,
+            "stop_loss": str(initial_stop_loss),
+            "old_target": None,
+            "target": str(initial_target) if initial_target is not None else None,
+            "step_points": "0.00",
+            "step_pnl": "0.00",
+            "cumulative_points": "0.00",
+            "cumulative_pnl": "0.00",
+        }
+    ]
+
+    prev_px = t.entry_price
+    has_terminal_transition = False
+
+    for tr in transitions:
+        step_pts = (tr.trigger_price - prev_px) * mult
+        cum_pts = (tr.trigger_price - t.entry_price) * mult
+        step_pnl = (step_pts * qty).quantize(Decimal("0.01"))
+        cum_pnl = (cum_pts * qty).quantize(Decimal("0.01"))
+
+        if tr.event_type == "TARGET_ACHIEVED":
+            title = f"Target #{tr.transition_seq} Hit · SL Trailed"
+        elif tr.event_type == "FINAL_TARGET_HIT":
+            title = "Final Target Hit"
+            has_terminal_transition = True
+        elif tr.event_type == "STOP_LOSS_HIT":
+            title = "Stop-Loss Hit · Exit"
+            has_terminal_transition = True
+        else:
+            title = tr.event_type.replace("_", " ").title()
+
+        steps.append(
+            {
+                "step_no": tr.transition_seq,
+                "event_type": tr.event_type,
+                "title": title,
+                "timestamp": tr.created_at.isoformat(),
+                "price": str(tr.trigger_price),
+                "level_price": str(tr.new_level_price),
+                "level_label": f"L{tr.new_level_index}",
+                "old_stop_loss": str(tr.old_stop_loss),
+                "stop_loss": str(tr.new_stop_loss),
+                "old_target": str(tr.old_target) if tr.old_target is not None else None,
+                "target": str(tr.new_target) if tr.new_target is not None else None,
+                "step_points": str(step_pts.quantize(Decimal("0.01"))),
+                "step_pnl": str(step_pnl),
+                "cumulative_points": str(cum_pts.quantize(Decimal("0.01"))),
+                "cumulative_pnl": str(cum_pnl),
+            }
+        )
+        prev_px = tr.trigger_price
+
+    # Append explicit exit node if trade closed by TIME_SQUARE_OFF or EMERGENCY_EXIT
+    if t.exit_time and t.exit_price is not None and not has_terminal_transition:
+        step_pts = (t.exit_price - prev_px) * mult
+        cum_pts = (t.exit_price - t.entry_price) * mult
+        steps.append(
+            {
+                "step_no": len(steps),
+                "event_type": t.exit_reason or "CLOSED",
+                "title": (t.exit_reason or "Closed").replace("_", " ").title(),
+                "timestamp": t.exit_time.isoformat(),
+                "price": str(t.exit_price),
+                "level_price": str(t.current_level_price),
+                "level_label": f"L{t.current_level_index}",
+                "old_stop_loss": str(t.active_stop_loss),
+                "stop_loss": str(t.active_stop_loss),
+                "old_target": str(t.next_target) if t.next_target is not None else None,
+                "target": None,
+                "step_points": str(step_pts.quantize(Decimal("0.01"))),
+                "step_pnl": str((step_pts * qty).quantize(Decimal("0.01"))),
+                "cumulative_points": str(cum_pts.quantize(Decimal("0.01"))),
+                "cumulative_pnl": str((cum_pts * qty).quantize(Decimal("0.01"))),
+            }
+        )
+
+    gross = t.realized_pnl if t.exit_time else t.unrealized_pnl
+    net = gross - t.charges
+    return {
+        "trade_id": t.trade_id,
+        "instrument": t.instrument,
+        "contract_symbol": t.contract_symbol,
+        "direction": t.direction,
+        "trading_mode": t.trading_mode,
+        "series_type": t.series_type,
+        "reference_price": str(t.reference_price),
+        "quantity": t.filled_quantity or t.quantity,
+        "entry_time": t.entry_time.isoformat(),
+        "entry_price": str(t.entry_price),
+        "exit_time": t.exit_time.isoformat() if t.exit_time else None,
+        "exit_price": str(t.exit_price) if t.exit_price is not None else None,
+        "status": t.state,
+        "exit_reason": t.exit_reason,
+        "initial_level_label": initial_level_label,
+        "initial_level_price": str(initial_level_price),
+        "initial_stop_loss": str(initial_stop_loss),
+        "initial_target": str(initial_target) if initial_target is not None else None,
+        "final_target": str(t.final_target),
+        "gross_pnl": str(gross),
+        "charges": str(t.charges),
+        "net_pnl": str(net),
+        "steps": steps,
+    }
+
+
 @router.get("/trades/calendar-summary")
 async def get_calendar_summary(
     db: AsyncSession = Depends(get_db_session),
