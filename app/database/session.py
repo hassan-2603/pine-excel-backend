@@ -53,6 +53,12 @@ async def create_all_tables() -> None:
             await conn.execute(
                 text("ALTER TABLE trading_strategies ADD COLUMN IF NOT EXISTS daily_target NUMERIC(18, 4) NOT NULL DEFAULT 50000")
             )
+            await conn.execute(
+                text("ALTER TABLE trading_strategies ADD COLUMN IF NOT EXISTS use_manual_reference_price BOOLEAN NOT NULL DEFAULT FALSE")
+            )
+            await conn.execute(
+                text("ALTER TABLE trading_strategies ADD COLUMN IF NOT EXISTS manual_reference_price NUMERIC(18, 6) NULL")
+            )
 
 
 async def get_db_session() -> AsyncGenerator[AsyncSession, None]:

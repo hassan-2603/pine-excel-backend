@@ -880,6 +880,8 @@ async def get_strategy(engine: TradingEngine = Depends(get_engine_dep)) -> Dict[
         "max_position_qty": s.max_position_qty,
         "trading_mode": s.trading_mode,
         "strict_pine_ml_zone": s.strict_pine_ml_zone,
+        "use_manual_reference_price": s.use_manual_reference_price,
+        "manual_reference_price": str(s.manual_reference_price) if s.manual_reference_price is not None else None,
     }
 
 
@@ -924,6 +926,8 @@ async def update_strategy(
     await db.commit()
     await db.refresh(strat)
     engine._apply_strategy(strat)
+    if strat.use_manual_reference_price and strat.manual_reference_price and strat.manual_reference_price > 0:
+        await engine.apply_manual_reference_price(strat.manual_reference_price)
     if engine.zebu_auth.is_connected:
         await engine.sync_live_market_feed()
     return await get_strategy(engine)

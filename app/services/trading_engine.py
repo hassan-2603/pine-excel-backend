@@ -289,6 +289,15 @@ class TradingEngine:
 
             self.engine_status = "RUNNING" if report.ok else "SUSPENDED"
 
+        # If manual reference price is active, generate levels from it immediately on startup
+        if (
+            self.strategy
+            and self.strategy.use_manual_reference_price
+            and self.strategy.manual_reference_price
+            and self.strategy.manual_reference_price > 0
+        ):
+            await self.apply_manual_reference_price(self.strategy.manual_reference_price)
+
         # If Zebu session was restored, start WS feed & re-subscribe active instrument
         if self.zebu_auth.is_connected:
             await self.market_data.start()
@@ -686,7 +695,16 @@ class TradingEngine:
             ltp_raw = quote.get("lp")
 
             if prev_close_raw and Decimal(str(prev_close_raw)) > 0:
-                ml_val = Decimal(str(prev_close_raw))
+                if (
+                    self.strategy.use_manual_reference_price
+                    and self.strategy.manual_reference_price
+                    and self.strategy.manual_reference_price > 0
+                ):
+                    ml_val = Decimal(str(self.strategy.manual_reference_price))
+                    ml_source = "MANUAL_OVERRIDE"
+                else:
+                    ml_val = Decimal(str(prev_close_raw))
+                    ml_source = "ZEBU_GETQUOTES_PREV_CLOSE"
                 bootstrapped_ml = str(ml_val)
                 series_type = ExcelSeriesType(self.strategy.excel_series_type)
                 ref_type = (
@@ -699,7 +717,7 @@ class TradingEngine:
                     reference_price=ml_val,
                     series_type=series_type,
                     reference_price_type=ref_type,
-                    source="ZEBU_GETQUOTES_PREV_CLOSE",
+                    source=ml_source,
                 )
 
             if ltp_raw and Decimal(str(ltp_raw)) > 0:
@@ -728,6 +746,23 @@ class TradingEngine:
             "bootstrapped_ml": bootstrapped_ml,
             "bootstrapped_ltp": bootstrapped_ltp,
         }
+
+    async def apply_manual_reference_price(self, manual_price: Decimal) -> GeneratedLevelSet:
+        """Generates active Excel levels and resets Pine ML strictly from the user's manual reference price."""
+        assert self.strategy is not None
+        series_type = ExcelSeriesType(self.strategy.excel_series_type)
+        ref_type = (
+            ReferencePriceType.OPTION_PREV_CLOSE
+            if series_type in (ExcelSeriesType.OPTION_PREMIUM_CORE, ExcelSeriesType.OPTION_PREMIUM_EXTENDED)
+            else ReferencePriceType.INDEX_PREV_CLOSE
+        )
+        return await self.set_reference_price_and_generate_levels(
+            instrument=self.strategy.instrument,
+            reference_price=Decimal(str(manual_price)),
+            series_type=series_type,
+            reference_price_type=ref_type,
+            source="MANUAL_OVERRIDE",
+        )
 
     async def _execute_entry_signal(
         self,

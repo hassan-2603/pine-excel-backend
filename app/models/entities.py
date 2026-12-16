@@ -85,6 +85,8 @@ class TradingStrategy(Base):
     trading_mode: Mapped[str] = mapped_column(String(16), default="PAPER", nullable=False)  # PAPER | LIVE
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     strict_pine_ml_zone: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    use_manual_reference_price: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    manual_reference_price: Mapped[Optional[Decimal]] = mapped_column(Numeric(18, 6), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_ist, onupdate=now_ist, nullable=False)
 
 

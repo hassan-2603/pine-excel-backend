@@ -68,6 +68,8 @@ class StrategyUpdateRequest(BaseModel):
     max_position_qty: Optional[int] = None
     trading_mode: Optional[str] = None
     strict_pine_ml_zone: Optional[bool] = None
+    use_manual_reference_price: Optional[bool] = None
+    manual_reference_price: Optional[Decimal] = Field(default=None, gt=0)
 
 
 class ReplayTickInput(BaseModel):
